@@ -1,0 +1,355 @@
+{
+    "namespace": "demo",
+    "caption": {
+        "type": "label",
+        "text": "#caption",
+        "bindings": [
+            {
+                "binding_type": "global",
+                "binding_name": "#caption"
+            }
+        ],
+        "size": [
+            120,
+            12
+        ],
+        "anchor_from": "top_left",
+        "anchor_to": "top_left"
+    },
+    "main": {
+        "type": "screen",
+        "controls": [
+            {
+                "box": {
+                    "type": "panel",
+                    "size": [
+                        160,
+                        70
+                    ],
+                    "controls": [
+                        {
+                            "title@demo.caption": {
+                                "offset": [
+                                    12,
+                                    10
+                                ]
+                            }
+                        },
+                        {
+                            "accept": {
+                                "type": "button",
+                                "size": [
+                                    120,
+                                    20
+                                ],
+                                "offset": [
+                                    12,
+                                    40
+                                ],
+                                "anchor_from": "top_left",
+                                "anchor_to": "top_left",
+                                "controls": [
+                                    {
+                                        "text": {
+                                            "type": "label",
+                                            "text": "Continue"
+                                        }
+                                    }
+                                ]
+                            }
+                        }
+                    ]
+                }
+            }
+        ]
+    },
+    "slider": {
+        "type": "slider",
+        "size": [
+            136,
+            16
+        ],
+        "anchor_from": "top_left",
+        "anchor_to": "top_left",
+        "slider_steps": 11,
+        "slider_box_control": "handle",
+        "background_control": "track",
+        "background_hover_control": "track_hover",
+        "progress_control": "progress",
+        "slider_track_button": "demo.change",
+        "property_bag": {
+            "#slider_value": 4
+        },
+        "controls": [
+            {
+                "track": {
+                    "type": "image",
+                    "texture": "textures/ui/track",
+                    "size": [
+                        "100%",
+                        6
+                    ]
+                }
+            },
+            {
+                "track_hover": {
+                    "type": "image",
+                    "texture": "textures/ui/track_hover",
+                    "size": [
+                        "100%",
+                        6
+                    ],
+                    "visible": false
+                }
+            },
+            {
+                "progress": {
+                    "type": "image",
+                    "texture": "textures/ui/progress",
+                    "size": [
+                        "100%",
+                        6
+                    ]
+                }
+            },
+            {
+                "handle": {
+                    "type": "slider_box",
+                    "size": [
+                        12,
+                        16
+                    ],
+                    "layer": 2,
+                    "default_control": "rest",
+                    "hover_control": "hover",
+                    "controls": [
+                        {
+                            "rest": {
+                                "type": "image",
+                                "texture": "textures/ui/thumb",
+                                "size": [
+                                    12,
+                                    16
+                                ]
+                            }
+                        },
+                        {
+                            "hover": {
+                                "type": "image",
+                                "texture": "textures/ui/thumb_hover",
+                                "size": [
+                                    12,
+                                    16
+                                ],
+                                "visible": false
+                            }
+                        }
+                    ]
+                }
+            }
+        ]
+    },
+    "widgets": {
+        "type": "screen",
+        "controls": [
+            {
+                "panel": {
+                    "type": "panel",
+                    "size": [
+                        186,
+                        112
+                    ],
+                    "controls": [
+                        {
+                            "bg": {
+                                "type": "image",
+                                "texture": "textures/ui/panel",
+                                "size": [
+                                    186,
+                                    112
+                                ],
+                                "layer": -1
+                            }
+                        },
+                        {
+                            "title": {
+                                "type": "label",
+                                "text": "Custom slider controls",
+                                "size": [
+                                    160,
+                                    12
+                                ],
+                                "anchor_from": "top_left",
+                                "anchor_to": "top_left",
+                                "offset": [
+                                    12,
+                                    12
+                                ]
+                            }
+                        },
+                        {
+                            "horizontal@demo.slider": {
+                                "offset": [
+                                    12,
+                                    34
+                                ]
+                            }
+                        },
+                        {
+                            "value": {
+                                "type": "label",
+                                "size": [
+                                    30,
+                                    12
+                                ],
+                                "anchor_from": "top_left",
+                                "anchor_to": "top_left",
+                                "offset": [
+                                    12,
+                                    54
+                                ],
+                                "text": "#value",
+                                "bindings": [
+                                    {
+                                        "binding_type": "view",
+                                        "source_control_name": "horizontal",
+                                        "source_property_name": "#slider_value",
+                                        "target_property_name": "#value"
+                                    }
+                                ]
+                            }
+                        },
+                        {
+                            "edit": {
+                                "type": "edit_box",
+                                "size": [
+                                    120,
+                                    16
+                                ],
+                                "anchor_from": "top_left",
+                                "anchor_to": "top_left",
+                                "offset": [
+                                    12,
+                                    78
+                                ],
+                                "max_length": 32,
+                                "text_control": "display_text",
+                                "property_bag": {
+                                    "#property_field": "Type here"
+                                },
+                                "controls": [
+                                    {
+                                        "edit_bg": {
+                                            "type": "image",
+                                            "texture": "textures/ui/track",
+                                            "size": [
+                                                "100%",
+                                                "100%"
+                                            ],
+                                            "layer": -1
+                                        }
+                                    },
+                                    {
+                                        "display_text": {
+                                            "type": "label",
+                                            "size": [
+                                                114,
+                                                12
+                                            ],
+                                            "text": "Type here"
+                                        }
+                                    }
+                                ]
+                            }
+                        },
+                        {
+                            "vertical@demo.slider": {
+                                "slider_direction": "vertical",
+                                "slider_steps": 1,
+                                "size": [
+                                    16,
+                                    86
+                                ],
+                                "offset": [
+                                    158,
+                                    12
+                                ],
+                                "property_bag": {
+                                    "#slider_value": 0.5
+                                },
+                                "controls": [
+                                    {
+                                        "track": {
+                                            "type": "image",
+                                            "texture": "textures/ui/track",
+                                            "size": [
+                                                6,
+                                                "100%"
+                                            ]
+                                        }
+                                    },
+                                    {
+                                        "track_hover": {
+                                            "type": "image",
+                                            "texture": "textures/ui/track_hover",
+                                            "size": [
+                                                6,
+                                                "100%"
+                                            ],
+                                            "visible": false
+                                        }
+                                    },
+                                    {
+                                        "progress": {
+                                            "type": "image",
+                                            "texture": "textures/ui/progress",
+                                            "size": [
+                                                6,
+                                                "100%"
+                                            ]
+                                        }
+                                    },
+                                    {
+                                        "handle": {
+                                            "type": "slider_box",
+                                            "size": [
+                                                16,
+                                                12
+                                            ],
+                                            "layer": 2,
+                                            "default_control": "rest",
+                                            "hover_control": "hover",
+                                            "controls": [
+                                                {
+                                                    "rest": {
+                                                        "type": "image",
+                                                        "texture": "textures/ui/thumb",
+                                                        "size": [
+                                                            16,
+                                                            12
+                                                        ]
+                                                    }
+                                                },
+                                                {
+                                                    "hover": {
+                                                        "type": "image",
+                                                        "texture": "textures/ui/thumb_hover",
+                                                        "size": [
+                                                            16,
+                                                            12
+                                                        ],
+                                                        "visible": false
+                                                    }
+                                                }
+                                            ]
+                                        }
+                                    }
+                                ]
+                            }
+                        }
+                    ]
+                }
+            }
+        ]
+    }
+}

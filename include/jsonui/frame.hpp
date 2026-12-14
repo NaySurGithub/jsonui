@@ -1,0 +1,61 @@
+#pragma once
+
+#include <jsonui/args.hpp>
+#include <limits>
+#include <string>
+#include <vector>
+
+namespace jsonui {
+struct extent {
+    float width = 0;
+    float height = 0;
+};
+
+struct rect {
+    float x = 0;
+    float y = 0;
+    float width = 0;
+    float height = 0;
+
+    bool contains(float px, float py) const noexcept;
+};
+
+inline constexpr std::size_t no_control = std::numeric_limits<std::size_t>::max();
+
+struct control {
+    std::string id, path, type, collection;
+    int index = -1;
+    int layer = 0;
+    rect bounds, clip;
+    float alpha = 1;
+    bool enabled = true;
+    std::string text;
+    value properties;
+    value property_bag;
+    std::vector<std::string> lines;
+    std::size_t parent_index = no_control;
+    float scroll_offset = 0;
+    float scroll_range = 0;
+
+    float slider_start = 0, slider_end = 0;
+    rect slider_thumb;
+    bool slider_vertical = false;
+    rect scroll_track;
+    float scroll_max = 0;
+    std::vector<value> binding_specs;
+};
+
+enum class command_kind { image, label, custom };
+
+struct draw_command {
+    command_kind kind;
+    std::size_t control_index;
+};
+
+struct frame {
+    extent viewport;
+    std::vector<control> controls;
+    std::vector<draw_command> draws;
+    const control* hit_test(float x, float y) const noexcept;
+};
+}

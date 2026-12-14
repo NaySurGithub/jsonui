@@ -1,0 +1,65 @@
+name: WebAssembly preview
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: lukka/get-cmake@v3.31.6
+      - uses: mymindstorm/setup-emsdk@v14
+        with:
+          version: '4.0.23'
+          actions-cache-folder: emsdk-cache
+      - uses: actions/checkout@v4
+        with:
+          repository: theperlinproject/conduit
+          ref: ${{ vars.JSONUI_CONDUIT_REF || 'main' }}
+          path: dependencies/conduit
+      - name: Build preview with Glaze and Conduit
+        run: |
+          emcmake cmake -S . -B build-web -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DJSONUI_BUILD_WEB_PREVIEW=ON -DJSONUI_BUILD_TESTS=OFF -DJSONUI_BUILD_TOOLS=OFF \
+            -DJSONUI_CONDUIT_SOURCE_DIR="$GITHUB_WORKSPACE/dependencies/conduit"
+          cmake --build build-web --parallel 2
+      - name: Index public Bedrock assets
+        run: |
+          git clone --depth 1 --filter=blob:none --no-checkout https://github.com/Mojang/bedrock-samples samples-index
+          python3 tools/preview/generate_manifest.py --repo samples-index --out build-web/site/assets-manifest.json
+          test -s build-web/site/jsonui-preview.wasm
+          test -s build-web/site/jsonui-preview.js
+          test -s build-web/site/index.html
+          node --input-type=module --check < build-web/site/preview.js
+          node --input-type=module --check < build-web/site/zip.js
+          cp LICENSE build-web/site/LICENSE-jsonui.txt
+          cp dependencies/conduit/LICENSE build-web/site/LICENSE-conduit.txt
+          if [ -f build-web/_deps/glaze-src/LICENSE ]; then cp build-web/_deps/glaze-src/LICENSE build-web/site/LICENSE-glaze.txt; fi
+          printf '{"jsonui":"%s","conduit":"%s"}\n' "$GITHUB_SHA" "$(git -C dependencies/conduit rev-parse HEAD)" > build-web/site/version.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: jsonui-web
+          path: build-web/site/
+          if-no-files-found: error
+      - uses: actions/upload-pages-artifact@v3
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        with:
+          path: build-web/site/
+  deploy:
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    needs: build
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Publish preview
+        id: deployment
+        uses: actions/deploy-pages@v4

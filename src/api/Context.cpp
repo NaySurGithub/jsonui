@@ -1,0 +1,553 @@
+#include "jsonui/detail/InputNavigation.hpp"
+#include "jsonui/detail/WidgetState.hpp"
+#include <algorithm>
+#include <cmath>
+#include <jsonui/jsonui.hpp>
+#include <stdexcept>
+#include <unordered_map>
+
+namespace jsonui {
+namespace {
+using library = engine::UiLibrary;
+
+bool equal(const value& a, const value& b) {
+    if (a.type != b.type)
+        return false;
+    switch (a.type) {
+    case value::Type::Null:
+        return true;
+    case value::Type::Bool:
+        return a.boolean == b.boolean;
+    case value::Type::Number:
+        return a.number == b.number;
+    case value::Type::String:
+        return a.string == b.string;
+    case value::Type::Array:
+        return a.array.size() == b.array.size() &&
+               std::equal(a.array.begin(), a.array.end(), b.array.begin(), equal);
+    case value::Type::Object:
+        return a.object.size() == b.object.size() &&
+               std::equal(a.object.begin(), a.object.end(), b.object.begin(),
+                          [](const auto& x, const auto& y) {
+                              return x.first == y.first && equal(x.second, y.second);
+                          });
+    }
+    return false;
+}
+
+bool assign(bindings& map, std::string_view key, value v) {
+    auto it = map.find(std::string(key));
+    if (it != map.end()) {
+        if (equal(it->second, v))
+            return false;
+        it->second = std::move(v);
+    } else
+        map.emplace(key, std::move(v));
+    return true;
+}
+
+rect intersect(rect a, rect b) {
+    auto x = std::max(a.x, b.x), y = std::max(a.y, b.y);
+    return {x, y, std::max(0.f, std::min(a.x + a.width, b.x + b.width) - x),
+            std::max(0.f, std::min(a.y + a.height, b.y + b.height) - y)};
+}
+
+void emit(frame& out, const engine::LNode& n, rect clip, bool clipping = true,
+          std::size_t parent = no_control) {
+    if (!n.visible || !n.paint)
+        return;
+    const rect bounds{n.ax, n.ay, n.w, n.h};
+    const auto viewport = rect{0, 0, out.viewport.width, out.viewport.height};
+    if (const auto* allowed = n.Get("allow_clipping"); allowed && allowed->IsBool())
+        clipping = allowed->boolean;
+    if (n.Bool("clips_children", false) && n.type != "button")
+        clip = intersect(clip, bounds);
+    if (n.progressClip) {
+        rect progressClip = bounds;
+        if (n.progressVertical)
+            progressClip.height = *n.progressClip;
+        else
+            progressClip.width = *n.progressClip;
+        clip = intersect(clip, progressClip);
+        clipping = true;
+    }
+    const auto index = out.controls.size();
+    out.controls.push_back({n.id, n.instanceKey, n.type, n.collection, n.index, n.layer, bounds,
+                            clipping ? clip : viewport, n.alpha, n.enabled, n.text, n.p, n.bag, n.lines,
+                            parent, n.scrollOffset, n.scrollRange});
+    auto& control = out.controls.back();
+    control.slider_start = n.sliderStart;
+    control.slider_end = n.sliderEnd;
+    control.slider_thumb = {n.sliderThumb[0], n.sliderThumb[1], n.sliderThumb[2], n.sliderThumb[3]};
+    control.slider_vertical = n.sliderVertical;
+    control.scroll_track = {n.scrollTrackX, n.scrollTrackTop, n.scrollTrackWidth, n.scrollTrackHeight};
+    control.scroll_max = n.scrollMax;
+    if (n.type == "slider" || n.type == "toggle" || n.type == "edit_box" || n.type == "dropdown")
+        control.binding_specs = n.src->bindings;
+    if (n.type == "image")
+        out.draws.push_back({command_kind::image, index});
+    else if (n.type == "label")
+        out.draws.push_back({command_kind::label, index});
+    else if (n.type == "custom")
+        out.draws.push_back({command_kind::custom, index});
+    for (auto& kid : n.kids)
+        emit(out, *kid, clip, clipping, index);
+}
+
+struct data_source final : engine::UiData {
+    bindings global;
+    std::unordered_map<std::string, std::vector<bindings>> collections;
+    std::unordered_map<std::string, std::vector<std::string>> collectionIdentities;
+    std::unordered_map<std::string, std::vector<factory_item>> factories;
+
+    bool Global(const std::string& key, value& out) const override {
+        auto it = global.find(key);
+        if (it == global.end())
+            return false;
+        out = it->second;
+        return true;
+    }
+
+    int CollectionSize(const std::string& name) const override {
+        auto it = collections.find(name);
+        return it == collections.end() ? 0 : static_cast<int>(std::min<size_t>(16384, it->second.size()));
+    }
+
+    std::string CollectionIdentity(const std::string& name, int i) const override {
+        const auto it = collectionIdentities.find(name);
+        if (it == collectionIdentities.end() || i < 0 || static_cast<size_t>(i) >= it->second.size())
+            return {};
+        return it->second[static_cast<size_t>(i)];
+    }
+
+    bool CollectionValue(const std::string& name, int i, const std::string& key, value& out) const override {
+        auto it = collections.find(name);
+        if (it == collections.end() || i < 0 || static_cast<size_t>(i) >= it->second.size())
+            return false;
+        auto v = it->second[i].find(key);
+        if (v == it->second[i].end())
+            return false;
+        out = v->second;
+        return true;
+    }
+
+    std::vector<factory_item> Factory(const std::string& name) const override {
+        auto it = factories.find(name);
+        return it == factories.end() ? std::vector<factory_item>{} : it->second;
+    }
+};
+}
+
+struct context::impl {
+    std::shared_ptr<library> lib;
+    std::vector<std::filesystem::path> roots;
+    std::vector<std::string> problems;
+    bool packs = true;
+    std::shared_ptr<assets> resources;
+};
+
+struct screen::impl {
+    std::shared_ptr<library> lib;
+    std::string reference;
+    bindings variables;
+    data_source data;
+    services svc;
+    std::shared_ptr<assets> resources;
+    engine::AnimHost anim;
+    detail::widget_state widgets;
+    build_report report;
+    std::unique_ptr<engine::Node> tree;
+    frame output;
+    bool dirty = true, compile_dirty = true;
+    size_t evaluations = 0, compilations = 0;
+
+    value animation(std::string ref, const std::string& current_ns) {
+        if (ref.starts_with('@'))
+            ref.erase(0, 1);
+        auto dot = ref.find('.');
+        auto ns = dot == std::string::npos ? current_ns : ref.substr(0, dot);
+        auto name = dot == std::string::npos ? ref : ref.substr(dot + 1);
+        if (const auto* def = lib->Find(ns, name))
+            return *def->json;
+        return {};
+    }
+};
+
+context::context() : p(std::make_unique<impl>()) {
+}
+
+context::~context() = default;
+context::context(context&&) noexcept = default;
+context& context::operator=(context&&) noexcept = default;
+
+bool context::load(std::vector<std::filesystem::path> roots, bool packs) {
+    auto candidate = std::make_shared<library>();
+    std::vector<std::string> paths;
+    paths.reserve(roots.size());
+    for (auto& path : roots)
+        paths.push_back(path.string());
+    if (packs)
+        candidate->SetPackRoots(std::move(paths));
+    else
+        candidate->SetRoots(std::move(paths));
+    const bool scanned = candidate->Scan();
+    candidate->GlobalVariables();
+    p->problems = candidate->Problems();
+
+    if (!scanned)
+        return false;
+    p->resources = std::make_shared<assets>(packs ? roots : std::vector<std::filesystem::path>{});
+    p->resources->load_language("en_US");
+    p->lib = std::move(candidate);
+    p->roots = std::move(roots);
+    p->packs = packs;
+    return true;
+}
+
+bool context::load_packs(std::vector<std::filesystem::path> roots) {
+    return load(std::move(roots), true);
+}
+
+bool context::load_ui_directories(std::vector<std::filesystem::path> roots) {
+    return load(std::move(roots), false);
+}
+
+bool context::reload() {
+    return load(p->roots, p->packs);
+}
+
+bool context::changed() const {
+    return p->lib && p->lib->Changed();
+}
+
+const std::vector<std::string>& context::diagnostics() const {
+    return p->problems;
+}
+
+std::vector<std::string> context::definitions() {
+    return p->lib ? p->lib->References() : std::vector<std::string>{};
+}
+
+screen context::create(std::string_view reference, bindings variables) {
+    if (!p->lib)
+        throw std::logic_error("jsonui: load a resource pack first");
+    auto dot = reference.find('.');
+    if (dot == std::string_view::npos ||
+        !p->lib->Find(std::string(reference.substr(0, dot)), std::string(reference.substr(dot + 1))))
+        throw std::invalid_argument("jsonui: unknown control " + std::string(reference));
+    auto s = std::make_unique<screen::impl>();
+    s->lib = p->lib;
+    s->reference = reference;
+    s->variables = std::move(variables);
+    s->resources = p->resources;
+    return screen(std::move(s));
+}
+
+screen::screen(std::unique_ptr<impl> state) : p(std::move(state)) {
+}
+
+screen::~screen() = default;
+screen::screen(screen&&) noexcept = default;
+screen& screen::operator=(screen&&) noexcept = default;
+
+void screen::set(std::string_view name, value v) {
+    if (!name.starts_with('#'))
+        throw std::invalid_argument("jsonui: binding name must start with #");
+    for (const auto& path : p->widgets.external_write(name)) {
+        std::erase_if(p->anim.bindingRecs, [&](const auto& item) {
+            return item.first.starts_with(path + "|binding:");
+        });
+        p->dirty = true;
+    }
+    if (assign(p->data.global, name, std::move(v))) {
+        p->dirty = true;
+        if (p->report.structuralBindings.contains(std::string(name)))
+            p->compile_dirty = true;
+    }
+}
+
+bool screen::unset(std::string_view name) {
+    if (!name.starts_with('#'))
+        throw std::invalid_argument("jsonui: binding name must start with #");
+    const bool removed = p->data.global.erase(std::string(name)) != 0;
+    if (removed) {
+        p->dirty = true;
+        if (p->report.structuralBindings.contains(std::string(name)))
+            p->compile_dirty = true;
+    }
+    return removed;
+}
+
+void screen::set_variable(std::string_view name, value v) {
+    if (!name.starts_with('$'))
+        throw std::invalid_argument("jsonui: variable name must start with $");
+    if (assign(p->variables, name, std::move(v)))
+        p->dirty = p->compile_dirty = true;
+}
+
+void screen::set_collection(std::string_view name, std::vector<bindings> rows) {
+    for (const auto& path : p->widgets.external_write({}, name)) {
+        std::erase_if(p->anim.bindingRecs, [&](const auto& item) {
+            return item.first.starts_with(path + "|binding:");
+        });
+    }
+    const std::string key(name);
+    const bool identityChanged = p->data.collectionIdentities.erase(key) != 0;
+    auto existing = p->data.collections.find(key);
+    if (!identityChanged && existing != p->data.collections.end() && existing->second.size() == rows.size() &&
+        std::equal(existing->second.begin(), existing->second.end(), rows.begin(),
+                   [](const auto& a, const auto& b) {
+                       if (a.size() != b.size())
+                           return false;
+                       return std::ranges::all_of(a, [&](const auto& entry) {
+                           const auto found = b.find(entry.first);
+                           return found != b.end() && equal(entry.second, found->second);
+                       });
+                   }))
+        return;
+    p->data.collections.insert_or_assign(key, std::move(rows));
+    p->dirty = true;
+}
+
+void screen::set_collection_rows(std::string_view name, std::vector<collection_row> rows) {
+    std::unordered_set<std::string> unique;
+    std::vector<std::string> identities;
+    std::vector<bindings> values;
+    identities.reserve(rows.size());
+    values.reserve(rows.size());
+    for (auto& row : rows) {
+        if (row.identity.empty() || !unique.insert(row.identity).second)
+            throw std::invalid_argument("jsonui: collection identities must be nonempty and unique");
+        identities.push_back(std::move(row.identity));
+        values.push_back(std::move(row.properties));
+    }
+    set_collection(name, std::move(values));
+    p->data.collectionIdentities.insert_or_assign(std::string(name), std::move(identities));
+    p->dirty = true;
+}
+
+void screen::set_factory(std::string_view name, std::vector<factory_item> rows) {
+    p->data.factories.insert_or_assign(std::string(name), std::move(rows));
+    p->dirty = true;
+}
+
+void screen::set_services(services svc) {
+    p->svc = std::move(svc);
+    p->dirty = true;
+}
+
+void screen::fire(std::string_view event) {
+    p->anim.Fire(std::string(event));
+    p->dirty = true;
+}
+
+animation_notifications screen::take_animation_notifications() {
+    auto result = std::move(p->anim.notifications);
+    p->anim.notifications = {};
+    std::stable_sort(result.events.begin(), result.events.end(), [](const auto& a, const auto& b) {
+        return a.time < b.time;
+    });
+    return result;
+}
+
+void screen::set_control_property(std::string_view path, std::string_view property, value v) {
+    if (!property.starts_with('#'))
+        throw std::invalid_argument("jsonui: control property must start with #");
+    p->widgets.set(path, property, std::move(v));
+    p->dirty = true;
+}
+
+void screen::apply_input(const std::vector<input_event>& events) {
+    for (const auto& event : events) {
+        for (auto& write : p->widgets.apply(p->output, event)) {
+            if (write.collection.empty()) {
+                if (assign(p->data.global, write.name, std::move(write.data)) &&
+                    p->report.structuralBindings.contains(write.name))
+                    p->compile_dirty = true;
+            } else if (auto rows = p->data.collections.find(write.collection);
+                       rows != p->data.collections.end() && write.row >= 0 &&
+                       static_cast<std::size_t>(write.row) < rows->second.size()) {
+                assign(rows->second[static_cast<std::size_t>(write.row)], write.name, std::move(write.data));
+            }
+
+            std::erase_if(p->anim.bindingRecs, [&](const auto& item) {
+                return item.first.starts_with(write.path + "|binding:");
+            });
+        }
+        if ((event.phase == input_phase::activate || event.phase == input_phase::change) &&
+            !event.action.empty())
+            p->anim.Fire(event.action);
+        p->dirty = true;
+    }
+}
+
+void screen::update(double dt) {
+    if (!std::isfinite(dt) || dt < 0)
+        throw std::invalid_argument("jsonui: invalid elapsed time");
+    if (!std::isfinite(p->anim.now + dt))
+        throw std::invalid_argument("jsonui: elapsed time overflow");
+    p->anim.now += dt;
+    if (dt > 0 && p->anim.animating)
+        p->dirty = true;
+}
+
+void screen::invalidate() {
+    p->dirty = true;
+    if (p->resources)
+        p->resources->invalidate();
+}
+
+const frame& screen::layout(extent viewport) {
+    if (!std::isfinite(viewport.width) || !std::isfinite(viewport.height) || viewport.width <= 0 ||
+        viewport.height <= 0)
+        throw std::invalid_argument("jsonui: invalid viewport");
+    if (p->compile_dirty) {
+        p->report = {};
+        p->tree = engine::BuildTree(*p->lib, p->reference, p->variables, p->report, true, &p->data.global);
+        p->compile_dirty = false;
+        p->dirty = true;
+        ++p->compilations;
+    }
+    if (!p->dirty && p->output.viewport.width == viewport.width &&
+        p->output.viewport.height == viewport.height)
+        return p->output;
+    auto svc = p->svc;
+    svc.anim = &p->anim;
+
+    bindings stateScratch, overrideScratch;
+    const auto externalState = svc.controlProperties;
+    const auto externalOverride = svc.controlOverrides;
+    const auto combine = [](auto& scratch, const auto& callback, const auto& local,
+                            std::string_view path) -> const bindings* {
+        scratch.clear();
+        if (callback) {
+            if (const auto* provided = callback(path))
+                scratch = *provided;
+        }
+        if (const auto it = local.find(std::string(path)); it != local.end()) {
+            for (const auto& [name, data] : it->second)
+                scratch.insert_or_assign(name, data);
+        }
+        return scratch.empty() ? nullptr : &scratch;
+    };
+    svc.controlProperties = [&](std::string_view path) {
+        return combine(stateScratch, externalState, p->widgets.properties, path);
+    };
+    svc.controlOverrides = [&](std::string_view path) {
+        return combine(overrideScratch, externalOverride, p->widgets.overrides, path);
+    };
+    auto offsets = svc.scrollOffsets ? *svc.scrollOffsets : std::unordered_map<std::string, float>{};
+    for (const auto& [path, offset] : p->widgets.scroll_offsets)
+        offsets.insert_or_assign(path, offset);
+    svc.scrollOffsets = &offsets;
+    auto radios = svc.radioSelection ? *svc.radioSelection : std::unordered_map<std::string, int>{};
+    for (const auto& [group, index] : p->widgets.radio_selection)
+        radios.insert_or_assign(group, index);
+    svc.radioSelection = &radios;
+    if (p->resources) {
+        auto res = p->resources;
+        if (!svc.localize)
+            svc.localize = [res](const std::string& name) {
+                return res->localize(name);
+            };
+        if (!svc.textureSize)
+            svc.textureSize = [res](const std::string& name, int& w, int& h) {
+                auto texture = res->texture(name);
+                if (!texture || !texture->width || !texture->height)
+                    return false;
+                w = texture->width;
+                h = texture->height;
+                return true;
+            };
+        if (!svc.textureBaseSize)
+            svc.textureBaseSize = [res](const std::string& name, int& w, int& h) {
+                auto texture = res->texture(name);
+                if (!texture || !texture->metadata.baseW || !texture->metadata.baseH)
+                    return false;
+                w = texture->metadata.baseW;
+                h = texture->metadata.baseH;
+                return true;
+            };
+        if (!svc.textureAnimation)
+            svc.textureAnimation = [res](const std::string& name) {
+                auto texture = res->texture(name);
+                return texture ? texture->metadata.animation
+                               : std::shared_ptr<const engine::AsepriteAnimation>{};
+            };
+    }
+    svc.factoryTemplate = [this](engine::DeferredFactory& factory) {
+        return engine::CompileFactory(*p->lib, factory, p->report);
+    };
+    auto fallback = svc.animDef;
+    svc.animDef = [this, fallback](const std::string& name, const std::string& ns) {
+        auto v = p->animation(name, ns);
+        return v.IsObject() || !fallback ? v : fallback(name, ns);
+    };
+    p->output.viewport = viewport;
+    p->output.controls.clear();
+    p->output.draws.clear();
+    auto previous = std::move(p->anim.liveInstances);
+    p->anim.liveInstances.clear();
+    if (p->tree) {
+        auto result = engine::EvaluateTree(*p->tree, p->data, svc, viewport.width, viewport.height);
+
+        for (int pass = 1; pass < 8 && p->anim.replayNeeded; ++pass)
+            result = engine::EvaluateTree(*p->tree, p->data, svc, viewport.width, viewport.height);
+        if (result)
+            emit(p->output, *result, {0, 0, viewport.width, viewport.height});
+    } else {
+        p->anim.bindingRecs.clear();
+        p->anim.recs.clear();
+        p->anim.animating = false;
+    }
+    p->widgets.prune(previous, p->anim.liveInstances);
+    std::stable_sort(p->output.draws.begin(), p->output.draws.end(), [&](auto a, auto b) {
+        return p->output.controls[a.control_index].layer < p->output.controls[b.control_index].layer;
+    });
+    p->dirty = false;
+    ++p->evaluations;
+    return p->output;
+}
+
+const build_report& screen::report() const {
+    return p->report;
+}
+
+bool screen::animating() const {
+    return p->anim.animating;
+}
+
+size_t screen::evaluation_count() const {
+    return p->evaluations;
+}
+
+size_t screen::compilation_count() const {
+    return p->compilations;
+}
+
+void binding_writer::set(std::string_view name, value v) {
+    target.set(name, std::move(v));
+}
+
+bool rect::contains(float px, float py) const noexcept {
+    return width > 0 && height > 0 && px >= x && py >= y && px < x + width && py < y + height;
+}
+
+const control* frame::hit_test(float x, float y) const noexcept {
+    const control* best = nullptr;
+    const auto modal = detail::modal_boundary(*this);
+    for (std::size_t i = 0; i < controls.size(); ++i) {
+        const auto& c = controls[i];
+        if (!detail::within(*this, i, modal) || !c.enabled || !c.bounds.contains(x, y) ||
+            !c.clip.contains(x, y))
+            continue;
+        if (c.type != "button" && c.type != "toggle" && c.type != "slider" && c.type != "edit_box" &&
+            c.type != "input_panel" && c.type != "scroll_view" && c.type != "dropdown" &&
+            c.type != "slider_box" && c.scroll_track.height <= 0)
+            continue;
+        if (!best || best->layer <= c.layer)
+            best = &c;
+    }
+    return best;
+}
+}
