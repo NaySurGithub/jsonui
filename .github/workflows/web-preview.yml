@@ -41,6 +41,7 @@ jobs:
           test -s build-web/site/jsonui-preview.js
           test -s build-web/site/index.html
           node --input-type=module --check < build-web/site/preview.js
+          node --input-type=module --check < build-web/site/editor.js
           node --input-type=module --check < build-web/site/zip.js
           cp LICENSE build-web/site/LICENSE-jsonui.txt
           cp dependencies/conduit/LICENSE build-web/site/LICENSE-conduit.txt

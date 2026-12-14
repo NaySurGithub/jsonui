@@ -1,12 +1,23 @@
 import createModule from './jsonui-preview.js';
 import { zipReader } from './zip.js';
+import { createEditor } from './editor.js';
 const $ = id => document.getElementById(id);
 const canvas = $('canvas');
-const surface = document.createElement('canvas');
+const surface = $('surface');
+const stage = $('stage');
 const ctx = surface.getContext('2d', { willReadFrequently: true });
 const status = message => $('status').textContent = message;
 const diag = message => $('diagnostics').textContent = String(message);
-const module = await createModule({ canvas, printErr: console.warn });
+let module;
+try {
+    module = await createModule({ canvas, printErr: console.warn });
+} catch (error) {
+    status('WebAssembly failed to start');
+    diag(error.message);
+    $('empty').textContent = 'The JSON UI engine could not start. Check the deployment and browser console.';
+    $('empty').hidden = false;
+    throw error;
+}
 const fs = module.FS;
 const call = (name, returnType, args = [], values = []) => module.ccall(`jsonui_preview_${name}`, returnType, args, values);
 const fail = () => {
@@ -16,8 +27,33 @@ const bitmapCache = new Map();
 const pending = new Map();
 const downloads = new Map();
 const fontFaces = new Map();
-let manifest, assetPaths = new Set(), roots = [], definitions = [], playing = true, dirty = true, selected = '', busy = false;
-let lastTime = 0, frame = null, upload = 0, uploadBytes = 0, serial = 0, bitmapFont = null;
+let manifest, assetPaths = new Set(), roots = [], definitionRoots = [], definitions = [];
+let playing = true, dirty = true, selected = '', busy = false;
+let indexTask, fontTask;
+const localTextures = new Set();
+let lastTime = 0, frame = null, serial = 0, bitmapFont = null;
+let documentName = 'New document', sourceDirty = false, compileTimer = 0, compileError = '', runtimeError = '';
+let packDiagnostics = [], rendererFailures = 0, conduitAvailable = true;
+let pendingPixels = null;
+const remoteFailures = new Set();
+const packNames = new Map([['/demo', 'Example'], ['/vanilla', 'Vanilla'], ['/custom', 'Custom textures']]);
+const assetStatus = message => $('asset-state').textContent = message;
+const sourceEditor = createEditor({
+    textarea: $('source'),
+    highlight: $('highlight'),
+    lines: $('line-numbers'),
+    cursor: $('cursor-position'),
+    onChange: () => {
+        sourceDirty = true;
+        scheduleCompile();
+    }
+});
+module.copyUiPixels = destination => {
+    if (!pendingPixels || destination.byteLength !== pendingPixels.byteLength)
+        return false;
+    destination.set(pendingPixels);
+    return true;
+};
 const events = [];
 const phaseNames = ['press', 'release', 'activate', 'cancel', 'focus', 'blur', 'text', 'scroll', 'change', 'hover enter', 'hover leave'];
 function write(path, bytes) {
@@ -27,8 +63,8 @@ function write(path, bytes) {
     fs.writeFile(path, bytes);
 }
 async function cachedFetch(url) {
-    const cache = globalThis.caches ? await caches.open('jsonui-assets-v1') : null;
-    const cached = cache && await cache.match(url);
+    const cache = globalThis.caches ? await caches.open('jsonui-assets-v1').catch(() => null) : null;
+    const cached = cache && await cache.match(url).catch(() => null);
     if (cached)
         return cached;
     const response = await fetch(url, { credentials: 'omit' });
@@ -62,88 +98,348 @@ async function vanillaFile(path) {
         throw e;
     }
 }
-async function downloadVanilla() {
-    manifest = await (await fetch('assets-manifest.json')).json();
-    if (!/^[a-f0-9]{40}$/.test(manifest.ref) || manifest.repository !== 'Mojang/bedrock-samples')
-        throw Error('Invalid asset manifest');
-    assetPaths = new Set(manifest.files);
-    const wanted = manifest.files.filter(p => p.startsWith('ui/') || p.startsWith('font/') || p.startsWith('texts/') || p.startsWith('textures/ui/') && p.endsWith('.json'));
+async function ensureAssetIndex() {
+    if (manifest)
+        return manifest;
+    if (!indexTask) {
+        indexTask = (async () => {
+            const response = await fetch('assets-manifest.json');
+            if (!response.ok)
+                throw Error('Minecraft asset index is unavailable');
+            const index = await response.json();
+            if (!/^[a-f0-9]{40}$/.test(index.ref) || index.repository !== 'Mojang/bedrock-samples' || !Array.isArray(index.files))
+                throw Error('Invalid asset manifest');
+            assetPaths = new Set(index.files.filter(path => typeof path === 'string' && validRelative(path)));
+            manifest = index;
+            remoteFailures.clear();
+            filterTextures();
+            invalidate();
+            return manifest;
+        })().catch(error => {
+            indexTask = undefined;
+            throw error;
+        });
+    }
+    return indexTask;
+}
+
+async function fetchVanillaFiles(wanted, progress) {
     let next = 0, done = 0, failed = 0;
-    await Promise.all(Array.from({ length: 8 }, async () => {
+    await Promise.all(Array.from({ length: Math.min(8, wanted.length) }, async () => {
         while (next < wanted.length) {
-            const p = wanted[next++];
+            const path = wanted[next++];
             try {
-                await vanillaFile(p);
-            }
-            catch (e) {
-                console.warn(e);
+                await vanillaFile(path);
+            } catch (error) {
+                console.warn(error);
                 ++failed;
             }
-            status(`Vanilla UI and fonts: ${++done}/${wanted.length}`);
+            progress(++done, wanted.length);
         }
     }));
-    if (failed)
-        diag(`${failed} asset downloads failed; missing definitions may result.`);
-    roots = roots.filter(r => r != '/vanilla' && r != '/demo');
-    roots.push('/vanilla');
-    await loadFonts();
-    load();
+    return failed;
 }
-async function openFolder(files) {
-    const pack = `/packs/${++serial}`;
-    let total = 0;
-    for (const f of files) {
-        const parts = f.webkitRelativePath.split('/').slice(1);
-        if (parts.length === 0 || parts.some(p => !p || p === '..' || p === '.') || f.size > 32 * 1024 * 1024)
+
+async function prepareAssets() {
+    if (!fontTask) {
+        fontTask = (async () => {
+            await ensureAssetIndex();
+            const wanted = [...assetPaths].filter(path =>
+                /^font\/[^/]+\.(?:ttf|otf)$/i.test(path) ||
+                /^font\/(?:default8|ascii)\.png$/i.test(path) ||
+                path === 'texts/en_US.lang' || path === 'texts/en_GB.lang');
+            const failed = await fetchVanillaFiles(wanted, (done, total) =>
+                assetStatus(`Loading fonts and text: ${done}/${total}`));
+            call('refresh_language', null);
+            await loadFonts();
+            assetStatus(failed ? 'Textures indexed; some fonts unavailable' : 'Minecraft textures ready · loaded as needed');
+            if (failed)
+                fontTask = undefined;
+        })().catch(error => {
+            assetStatus('Offline · local textures and editor still work');
+            console.warn(error);
+            fontTask = undefined;
+        });
+    }
+    return fontTask;
+}
+
+async function downloadVanilla() {
+    await ensureAssetIndex();
+    const wanted = [...assetPaths].filter(path => path.startsWith('ui/'));
+    const failed = await fetchVanillaFiles(wanted, (done, total) =>
+        status(`Importing vanilla UI templates: ${done}/${total}`));
+    if (!definitionRoots.includes('/vanilla'))
+        definitionRoots.push('/vanilla');
+    await prepareAssets();
+    load();
+    if (failed) {
+        packDiagnostics.push(`${failed} vanilla UI downloads failed.`);
+        updateDiagnostics();
+    }
+}
+
+function filterTextures() {
+    const query = $('texture-search').value.trim().toLowerCase();
+    const list = $('textures');
+    const previous = list.value;
+    const references = new Set(localTextures);
+    for (const path of assetPaths) {
+        if (/^textures\/.*\.(png|tga)$/i.test(path))
+            references.add(path.replace(/\.(png|tga)$/i, ''));
+    }
+    const matches = [...references].filter(path => path.toLowerCase().includes(query)).sort();
+    const shown = matches.slice(0, 2000);
+    const fragment = document.createDocumentFragment();
+    for (const path of shown) {
+        const option = document.createElement('option');
+        option.value = path;
+        option.textContent = path;
+        fragment.append(option);
+    }
+    list.replaceChildren(fragment);
+    if (shown.includes(previous))
+        list.value = previous;
+    else if (shown.length)
+        list.selectedIndex = 0;
+    $('insert-texture').disabled = !list.value;
+    $('texture-count').textContent = matches.length > shown.length ?
+        `${shown.length} of ${matches.length} matches · refine search` : `${matches.length} textures`;
+}
+
+async function addTextures(files) {
+    for (const file of files) {
+        if (!validRelative(file.name) || file.name.includes('/') || !/\.(png|tga|json)$/i.test(file.name))
             continue;
-        total += f.size;
+        if (file.size > 32 * 1024 * 1024)
+            throw Error(`Texture ${file.name} exceeds 32 MiB`);
+        const path = `textures/custom/${file.name}`;
+        const destination = `/custom/${path}`;
+        write(destination, new Uint8Array(await file.arrayBuffer()));
+        const cached = bitmapCache.get(destination);
+        if (cached?.close)
+            cached.close();
+        bitmapCache.delete(destination);
+        if (/\.(png|tga)$/i.test(path))
+            localTextures.add(path.replace(/\.(png|tga)$/i, ''));
+    }
+    remoteFailures.clear();
+    filterTextures();
+    invalidate();
+}
+
+function validRelative(path) {
+    return path && !path.startsWith('/') && !/[\\:\0]/.test(path) &&
+        path.split('/').every(part => part && part !== '..' && part !== '.');
+}
+
+async function addPack(entries, name) {
+    const pack = `/packs/${++serial}`;
+    const files = entries.filter(entry => validRelative(entry.name));
+    const manifest = files.find(entry => entry.name.endsWith('/manifest.json') || entry.name === 'manifest.json');
+    const uiFile = files.find(entry => /(^|\/)ui\/[^/]+\.json$/i.test(entry.name));
+    const prefix = manifest ? manifest.name.slice(0, -'manifest.json'.length) : uiFile ? uiFile.name.slice(0, uiFile.name.lastIndexOf('ui/')) : '';
+    let total = 0;
+    let count = 0;
+    let hasUi = false;
+    const textures = [];
+    for (const entry of files) {
+        if (!entry.name.startsWith(prefix))
+            continue;
+        const relative = entry.name.slice(prefix.length);
+        if (!validRelative(relative) || !/^(ui|textures|font|texts)\//.test(relative) && relative !== 'manifest.json')
+            continue;
+        if (entry.size > 32 * 1024 * 1024)
+            continue;
+        const data = await entry.read();
+        total += data.length;
         if (total > 256 * 1024 * 1024)
             throw Error('Pack exceeds the 256 MiB preview limit');
-        write(`${pack}/${parts.join('/')}`, new Uint8Array(await f.arrayBuffer()));
+        write(`${pack}/${relative}`, data);
+        hasUi ||= relative.startsWith('ui/');
+        if (/^textures\/.*\.(png|tga)$/i.test(relative))
+            textures.push(relative.replace(/\.(png|tga)$/i, ''));
+        if (++count % 50 === 0)
+            status(`Importing ${name}: ${count} files`);
     }
-    roots = roots.filter(r => r != '/demo');
-    roots.unshift(pack);
-    await loadFonts();
-    load();
+    if (!count)
+        throw Error('No supported resource-pack files found');
+    roots.splice(1, 0, pack);
+    if (hasUi)
+        definitionRoots.unshift(pack);
+    packNames.set(pack, name);
+    try {
+        load();
+        await loadFonts();
+        for (const texture of textures)
+            localTextures.add(texture);
+        remoteFailures.clear();
+        filterTextures();
+    } catch (error) {
+        roots = roots.filter(root => root !== pack);
+        definitionRoots = definitionRoots.filter(root => root !== pack);
+        packNames.delete(pack);
+        throw error;
+    }
 }
+
+async function openFolder(files) {
+    if (!files.length)
+        return;
+    const name = files[0].webkitRelativePath.split('/')[0] || 'Folder';
+    const entries = Array.from(files, file => ({
+        name: file.webkitRelativePath.split('/').slice(1).join('/'),
+        size: file.size,
+        read: async () => new Uint8Array(await file.arrayBuffer())
+    }));
+    await addPack(entries, name);
+}
+
+async function openArchive(file) {
+    if (!file)
+        return;
+    if (file.size > 256 * 1024 * 1024)
+        throw Error('Archive exceeds the 256 MiB preview limit');
+    const zip = zipReader(new Uint8Array(await file.arrayBuffer()));
+    await addPack(zip.names.filter(name => !name.endsWith('/')).map(name => ({
+        name,
+        read: () => zip.read(name)
+    })), file.name);
+}
+
+function setCompileState(message, state) {
+    const el = $('compile-state');
+    el.textContent = message;
+    el.title = message;
+    el.dataset.state = state;
+}
+
+function updateDiagnostics() {
+    const messages = [];
+    if (compileError)
+        messages.push(`Editor: ${compileError}`);
+    if (runtimeError)
+        messages.push(`Renderer: ${runtimeError}`);
+    if (frame?.missing?.length)
+        messages.push('Missing definitions:\n' + frame.missing.slice(0, 60).join('\n'));
+    if (frame?.unresolved?.length)
+        messages.push('Unresolved variables:\n' + frame.unresolved.slice(0, 60).join('\n'));
+    if (packDiagnostics.length)
+        messages.push('Resource packs:\n' + packDiagnostics.slice(0, 40).join('\n'));
+    if (remoteFailures.size)
+        messages.push('Unavailable textures:\n' + [...remoteFailures].slice(0, 40).join('\n'));
+    diag(messages.join('\n\n') || 'No errors.');
+}
+
+function setEntries(choices, name) {
+    $('entry').replaceChildren(...choices.map(choice => {
+        const option = document.createElement('option');
+        option.value = choice;
+        option.textContent = choice;
+        return option;
+    }));
+    $('entry').value = name;
+}
+
+function compileDocument(preferred = selected) {
+    clearTimeout(compileTimer);
+    const raw = call('compile', 'string', ['string', 'string', 'string'], [sourceEditor.value, preferred || '', $('bindings').value]);
+    if (!raw) {
+        compileError = call('error', 'string') || 'JSON UI compilation failed';
+        setCompileState(compileError, 'error');
+        updateDiagnostics();
+        return false;
+    }
+    const result = JSON.parse(raw);
+    selected = result.selected;
+    setEntries(result.definitions, selected);
+    compileError = '';
+    runtimeError = '';
+    setCompileState(`Compiled ${selected}`, 'ok');
+    $('empty').hidden = true;
+    events.length = 0;
+    $('events').textContent = '';
+    dirty = true;
+    updateDiagnostics();
+    return true;
+}
+
+function scheduleCompile() {
+    clearTimeout(compileTimer);
+    setCompileState($('live').checked ? 'Waiting for edits...' : 'Unsaved changes · Run to preview', 'pending');
+    if ($('live').checked && !busy)
+        compileTimer = setTimeout(() => compileDocument(), 320);
+}
+
+function setDocument(text, name, preferred = '') {
+    clearTimeout(compileTimer);
+    documentName = name;
+    $('document-name').textContent = name;
+    $('document-name').title = name;
+    sourceEditor.value = text;
+    sourceDirty = false;
+    compileDocument(preferred);
+}
+
 function load() {
-    const result = call('load', 'string', ['string'], [JSON.stringify(roots)]);
+    const result = call('load', 'string', ['string'], [JSON.stringify({ ui: definitionRoots, assets: roots })]);
     if (!result)
         fail();
     const parsed = JSON.parse(result);
     definitions = parsed.definitions;
-    diag(parsed.diagnostics.join('\n'));
+    packDiagnostics = parsed.diagnostics;
+    $('packs').textContent = definitionRoots.length ? definitionRoots.map(root => packNames.get(root) || root).join(' · ') : 'No UI templates imported';
+    $('control-count').textContent = definitions.length ? `${definitions.length} templates` : 'No templates imported';
     filter();
-    const target = definitions.includes(selected) ? selected : definitions.includes('demo.main') ? 'demo.main' : definitions.find(n => n.endsWith('.hud_screen')) || definitions[0];
-    if (target)
-        select(target);
-    status(`${definitions.length} controls loaded`);
+    status(definitions.length ? `${definitions.length} templates loaded` : 'Standalone editor');
+    if (sourceEditor.value.trim())
+        compileDocument();
+    updateDiagnostics();
 }
+
 function filter() {
-    const query = $('search').value.toLowerCase();
-    $('controls').replaceChildren();
-    for (const name of definitions.filter(n => n.toLowerCase().includes(query)).slice(0, 5000)) {
+    const query = $('search').value.trim().toLowerCase();
+    const list = $('controls');
+    const previous = list.value;
+    const fragment = document.createDocumentFragment();
+    for (const name of definitions) {
+        if (!name.toLowerCase().includes(query))
+            continue;
         const option = document.createElement('option');
         option.value = name;
         option.textContent = name;
-        option.selected = name === selected;
-        $('controls').append(option);
+        fragment.append(option);
     }
+    list.replaceChildren(fragment);
+    list.value = previous || selected;
 }
-function select(name) {
-    if (!call('create', 'number', ['string'], [name]))
+
+function openDefinition(name) {
+    if (!name)
+        return;
+    const source = call('definition', 'string', ['string'], [name]);
+    if (!source)
         fail();
-    selected = name;
+    setDocument(source, `${name} · effective definition`, name);
     $('controls').value = name;
-    apply();
-    dirty = true;
 }
+
 function apply() {
-    const values = JSON.parse($('bindings').value);
-    if (!call('bindings', 'number', ['string'], [JSON.stringify(values)]))
-        fail();
+    if (!selected || $('compile-state').dataset.state === 'error' || $('compile-state').dataset.state === 'pending')
+        return compileDocument();
+    if (!call('bindings', 'number', ['string'], [$('bindings').value])) {
+        compileError = call('error', 'string') || 'Invalid host data';
+        setCompileState(compileError, 'error');
+        updateDiagnostics();
+        return false;
+    }
+    compileError = '';
+    setCompileState('Host data applied', 'ok');
     dirty = true;
+    updateDiagnostics();
+    return true;
 }
+
 async function image(path) {
     if (bitmapCache.has(path))
         return bitmapCache.get(path);
@@ -165,6 +461,7 @@ async function image(path) {
     catch (e) {
         console.warn(path, e);
         bitmapCache.set(path, null);
+        dirty = true;
         return null;
     }
     finally {
@@ -191,12 +488,16 @@ function decodeTga(bytes) {
     return createImageBitmap(new ImageData(pixels, w, h));
 }
 async function missingTexture(ref) {
-    if (!manifest || !ref || ref.includes('..') || ref.startsWith('#') || ref.startsWith('$') || pending.has(`remote:${ref}`))
+    if (!manifest || !ref || !validRelative(ref) || ref.startsWith('#') || ref.startsWith('$') || remoteFailures.has(ref) || pending.has(`remote:${ref}`))
         return;
     const key = `remote:${ref}`;
     const candidates = /\.(png|tga)$/i.test(ref) ? [ref] : [`${ref}.png`, `${ref}.tga`];
     const path = candidates.find(p => assetPaths.has(p));
-    if (!path || downloads.has(path))
+    if (!path) {
+        remoteFailures.add(ref);
+        return;
+    }
+    if (downloads.has(path))
         return;
     const task = (async () => {
         await vanillaFile(path);
@@ -208,17 +509,23 @@ async function missingTexture(ref) {
         await task;
     }
     catch (e) {
+        remoteFailures.add(ref);
         console.warn(e);
+        dirty = true;
     }
     finally {
         pending.delete(key);
     }
 }
-function findAsset(name) { for (const root of roots) {
-    const path = `${root}/${name}`;
-    if (fs.analyzePath(path).exists)
-        return path;
-} return null; }
+function findAsset(name) {
+    for (const root of roots) {
+        const path = `${root}/${name}`;
+        if (fs.analyzePath(path).exists)
+            return path;
+    }
+    return null;
+}
+
 async function loadFonts() {
     const files = [['MinecraftTen', 'font/MinecraftTen.ttf'], ['MinecraftSeven', 'font/MinecraftSeven.ttf'], ['MinecraftFive', 'font/MinecraftFive-Regular.ttf']];
     for (const [family, name] of files) {
@@ -298,7 +605,7 @@ function text(node) {
     const scale = (p.font_scale_factor || 1) * ({ small: .5, large: 2, extra_large: 4 }[p.font_size] || 1);
     const lh = (font === 1 ? 11 : 9) * scale;
     const lines = node.lines?.length ? node.lines : String(node.text || '').split('\n');
-    let top = p.text_alignment === 'center' || p.text_alignment === 'right' ? y : y;
+    let top = y;
     if (p.text_vertical_alignment === 'center')
         top += (h - lh * lines.length) / 2;
     else if (p.text_vertical_alignment === 'bottom')
@@ -333,42 +640,133 @@ function text(node) {
         }
     }
 }
-const tintSurface = document.createElement('canvas'), tintCtx = tintSurface.getContext('2d');
+const tintSurface = document.createElement('canvas');
+const tintCtx = tintSurface.getContext('2d');
+
+function fitCanvas() {
+    const scale = Math.min(stage.clientWidth / surface.width, stage.clientHeight / surface.height);
+    if (!(scale > 0))
+        return;
+    for (const target of [surface, canvas]) {
+        target.style.width = `${Math.floor(surface.width * scale)}px`;
+        target.style.height = `${Math.floor(surface.height * scale)}px`;
+    }
+}
+
+function setRenderer(name, detail) {
+    stage.dataset.renderer = name;
+    $('renderer').textContent = detail;
+    $('renderer').title = detail;
+}
+
+function present(width, height) {
+    if (!conduitAvailable) {
+        setRenderer('software', 'Canvas fallback · jsonui layout');
+        return;
+    }
+    try {
+        pendingPixels = ctx.getImageData(0, 0, width, height).data;
+        if (canvas.width !== width || canvas.height !== height) {
+            canvas.width = width;
+            canvas.height = height;
+        }
+        if (!call('present', 'number', ['number', 'number'], [width, height])) {
+            if (++rendererFailures >= 3)
+                conduitAvailable = false;
+            else
+                dirty = true;
+            setRenderer('software', 'Canvas fallback · Conduit unavailable');
+            return;
+        }
+        rendererFailures = 0;
+        setRenderer('conduit', 'Conduit / WebGL 2 · browser rasterization');
+    } catch (error) {
+        conduitAvailable = false;
+        setRenderer('software', 'Canvas fallback · Conduit unavailable');
+        runtimeError = error.message;
+        console.warn('Conduit presentation failed:', error);
+    } finally {
+        pendingPixels = null;
+    }
+}
+
+function placeholder(node, label) {
+    if (!$('guides').checked)
+        return false;
+    const [x, y, w, h] = node.bounds;
+    if (w <= 0 || h <= 0)
+        return false;
+    ctx.save();
+    ctx.fillStyle = '#53627c44';
+    ctx.fillRect(x, y, w, h);
+    ctx.strokeStyle = '#9ab9f5';
+    ctx.lineWidth = .5;
+    ctx.setLineDash([2, 2]);
+    ctx.strokeRect(x + .25, y + .25, Math.max(0, w - .5), Math.max(0, h - .5));
+    if (w >= 22 && h >= 9) {
+        ctx.beginPath();
+        ctx.rect(x, y, w, h);
+        ctx.clip();
+        ctx.fillStyle = '#b9c9e4';
+        ctx.font = '6px monospace';
+        ctx.textBaseline = 'top';
+        ctx.fillText(label, x + 2, y + 2, Math.max(1, w - 4));
+    }
+    ctx.restore();
+    return true;
+}
+
 function paint(scene, width, height, guiScale) {
     if (surface.width !== width || surface.height !== height) {
         surface.width = width;
         surface.height = height;
     }
+    fitCanvas();
     ctx.setTransform(guiScale, 0, 0, guiScale, 0, 0);
     ctx.globalAlpha = 1;
     ctx.fillStyle = '#23262d';
     ctx.fillRect(0, 0, width / guiScale, height / guiScale);
     ctx.imageSmoothingEnabled = false;
+    let drawn = 0;
+    let placeholders = 0;
+    let loading = 0;
     for (const node of scene.draws) {
+        if (node.kind === 'image' && !node.file)
+            void missingTexture(node.texture);
         const [cx, cy, cw, ch] = node.clip;
-        if (cw <= 0 || ch <= 0)
+        const [, , w, h] = node.bounds;
+        if (cw <= 0 || ch <= 0 || w <= 0 || h <= 0 || node.alpha <= 0)
             continue;
         const p = node.properties;
         ctx.save();
-        ctx.beginPath();
-        ctx.rect(cx, cy, cw, ch);
-        ctx.clip();
-        ctx.globalAlpha = Math.max(0, Math.min(1, node.alpha * (Array.isArray(p.color) ? p.color[3] ?? 1 : 1)));
-        if (node.kind === 'label')
-            text(node);
-        else if (node.kind === 'image') {
-            if (!node.file) {
-                void missingTexture(node.texture);
-                ctx.restore();
-                continue;
-            }
-            if (!bitmapCache.has(node.file)) {
-                void image(node.file);
-                ctx.restore();
-                continue;
-            }
-            const img = bitmapCache.get(node.file);
-            if (img) {
+        try {
+            ctx.beginPath();
+            ctx.rect(cx, cy, cw, ch);
+            ctx.clip();
+            ctx.globalAlpha = Math.max(0, Math.min(1, node.alpha * (Array.isArray(p.color) ? p.color[3] ?? 1 : 1)));
+            if (node.kind === 'label') {
+                text(node);
+                if (node.text || node.lines?.some(Boolean))
+                    ++drawn;
+                else if (placeholder(node, 'Empty text'))
+                    ++placeholders;
+            } else if (node.kind === 'image') {
+                if (!node.file) {
+                    if (placeholder(node, node.texture || 'Unbound texture'))
+                        ++placeholders;
+                    continue;
+                }
+                if (!bitmapCache.has(node.file)) {
+                    void image(node.file);
+                    ++loading;
+                    continue;
+                }
+                const img = bitmapCache.get(node.file);
+                if (!img) {
+                    if (placeholder(node, 'Image unavailable'))
+                        ++placeholders;
+                    continue;
+                }
                 ctx.imageSmoothingEnabled = !!p.bilinear;
                 let source = img;
                 const color = rgb(p.color);
@@ -386,30 +784,32 @@ function paint(scene, width, height, guiScale) {
                     tintCtx.globalCompositeOperation = 'source-over';
                     source = tintSurface;
                 }
-                for (const q of node.quads || [])
+                for (const q of node.quads || []) {
                     ctx.drawImage(source, ...q.src, ...q.dst);
+                    ++drawn;
+                }
+            } else if (placeholder(node, p.renderer || p.renderer_name || node.kind)) {
+                ++placeholders;
             }
+        } finally {
+            ctx.restore();
         }
-        ctx.restore();
     }
-    const pixels = ctx.getImageData(0, 0, width, height).data;
-    if (uploadBytes !== pixels.length) {
-        if (upload)
-            module._free(upload);
-        upload = module._malloc(pixels.length);
-        uploadBytes = pixels.length;
-    }
-    if (!upload)
-        throw Error('Cannot allocate preview framebuffer');
-    module.HEAPU8.set(pixels, upload);
-    if (!call('present', 'number', ['number', 'number', 'number', 'number'], [width, height, upload, pixels.length])) {
-        status('Conduit could not present a frame; retrying');
-        dirty = true;
+    present(width, height);
+    const count = `${scene.control_count ?? 0} controls · ${drawn} draws`;
+    $('draw-count').textContent = placeholders ? `${count} · ${placeholders} guides` : count;
+    const empty = $('empty');
+    empty.hidden = drawn > 0 || placeholders > 0;
+    if (!empty.hidden) {
+        empty.textContent = loading ? 'Loading textures...' : scene.control_count ?
+            'This control has no visible drawing commands. Try a screen, enable guides, or supply its host bindings.' :
+            'No visible controls. Check the selected entry, inherited definitions and host data.';
     }
 }
+
 function tick(now) {
     requestAnimationFrame(tick);
-    const dt = lastTime ? Math.min(.1, (now - lastTime) / 1000) : 0;
+    const dt = lastTime ? Math.min(.25, (now - lastTime) / 1000) : 0;
     lastTime = now;
     if (!selected || busy)
         return;
@@ -417,19 +817,22 @@ function tick(now) {
         return;
     dirty = false;
     try {
-        const width = Math.max(64, Math.min(4096, Number($('width').value) || 960)), height = Math.max(64, Math.min(4096, Number($('height').value) || 540)), scale = Number($('scale').value) || 1;
+        const width = Math.floor(Math.max(64, Math.min(4096, Number($('width').value) || 960)));
+        const height = Math.floor(Math.max(64, Math.min(4096, Number($('height').value) || 540)));
+        const scale = Number($('scale').value) || 1;
         const raw = call('frame', 'string', ['number', 'number', 'number'], [width / scale, height / scale, playing ? dt : 0]);
         if (!raw)
             fail();
         frame = JSON.parse(raw);
         paint(frame, width, height, scale);
-        if (frame.missing.length)
-            diag('Missing definitions:\n' + frame.missing.slice(0, 60).join('\n'));
-    }
-    catch (e) {
-        diag(e.message);
+        updateDiagnostics();
+    } catch (error) {
+        runtimeError = error.message;
+        updateDiagnostics();
+        console.error(error);
     }
 }
+
 function inputResult(raw) {
     if (!raw)
         return;
@@ -446,10 +849,10 @@ function inputResult(raw) {
     dirty = true;
 }
 function point(event) {
-    const rect = canvas.getBoundingClientRect();
+    const rect = surface.getBoundingClientRect();
     const scale = Number($('scale').value) || 1;
-    return [(event.clientX - rect.left) * canvas.width / rect.width / scale,
-        (event.clientY - rect.top) * canvas.height / rect.height / scale];
+    return [(event.clientX - rect.left) * surface.width / Math.max(1, rect.width) / scale,
+        (event.clientY - rect.top) * surface.height / Math.max(1, rect.height) / scale];
 }
 const editor = $('text-input');
 let composing = false;
@@ -459,24 +862,24 @@ function syncTextFocus() {
             editor.focus({ preventScroll: true });
     }
     else if (document.activeElement === editor) {
-        canvas.focus({ preventScroll: true });
+        stage.focus({ preventScroll: true });
     }
 }
 for (const [name, phase] of [['pointerdown', 0], ['pointerup', 1], ['pointercancel', 2],
     ['pointermove', 3], ['pointerleave', 4]]) {
-    canvas.addEventListener(name, event => {
+    stage.addEventListener(name, event => {
         if (busy || !selected)
             return;
         if (phase === 0) {
-            canvas.focus({ preventScroll: true });
-            canvas.setPointerCapture(event.pointerId);
+            stage.focus({ preventScroll: true });
+            stage.setPointerCapture(event.pointerId);
         }
         inputResult(call('pointer', 'string', ['number', 'number', 'number', 'number'], [phase, event.pointerId, ...point(event)]));
         if (phase === 0 || phase === 1)
             syncTextFocus();
     });
 }
-canvas.addEventListener('lostpointercapture', event => {
+stage.addEventListener('lostpointercapture', event => {
     inputResult(call('pointer', 'string', ['number', 'number', 'number', 'number'], [2, event.pointerId, ...point(event)]));
 });
 function key(event) {
@@ -498,10 +901,13 @@ function key(event) {
         syncTextFocus();
     }
 }
-canvas.addEventListener('keydown', key);
+stage.addEventListener('keydown', event => {
+    if (event.target !== editor)
+        key(event);
+});
 editor.addEventListener('keydown', key);
 function commitText() {
-    if (!editor.value)
+    if (!editor.value || !selected || busy)
         return;
     inputResult(call('text', 'string', ['string'], [editor.value]));
     editor.value = '';
@@ -517,7 +923,7 @@ editor.addEventListener('input', event => {
     if (!event.isComposing && !composing)
         commitText();
 });
-canvas.addEventListener('wheel', event => {
+stage.addEventListener('wheel', event => {
     if (busy || !selected)
         return;
     event.preventDefault();
@@ -527,38 +933,150 @@ async function run(task) {
     if (busy)
         return;
     busy = true;
+    clearTimeout(compileTimer);
     try {
         await task();
-    } catch (e) {
-        status('Error');
-        diag(e.message);
-        console.error(e);
+    } catch (error) {
+        status('Operation failed');
+        packDiagnostics.push(error.message);
+        updateDiagnostics();
+        console.error(error);
     } finally {
         busy = false;
         dirty = true;
+        if ($('live').checked && $('compile-state').dataset.state === 'pending')
+            scheduleCompile();
     }
+}
+
+function readText(path) {
+    return new TextDecoder().decode(fs.readFile(path));
+}
+
+function openExample() {
+    setDocument(readText('/demo/ui/demo.json'), 'demo.json', 'demo.widgets');
+}
+
+function confirmReplace() {
+    return !sourceDirty || confirm('Replace the edited document? Download it first to keep your changes.');
+}
+
+const starter = {
+    namespace: 'preview',
+    main: {
+        type: 'screen',
+        controls: [{
+            title: {
+                type: 'label',
+                text: 'Hello, JSON UI!',
+                size: [200, 20],
+                anchor_from: 'center',
+                anchor_to: 'center',
+                text_alignment: 'center',
+                shadow: true
+            }
+        }]
+    }
+};
+
+$('asset-retry').onclick = () => {
+    fontTask = undefined;
+    remoteFailures.clear();
+    invalidate();
+    void prepareAssets();
+};
+$('texture-files').onchange = event => run(async () => {
+    await addTextures(event.target.files);
+    event.target.value = '';
+});
+$('texture-search').oninput = filterTextures;
+$('textures').onchange = () => $('insert-texture').disabled = !$('textures').value;
+$('insert-texture').onclick = () => {
+    if ($('textures').value)
+        sourceEditor.insert(JSON.stringify($('textures').value));
+};
+for (const button of document.querySelectorAll('[data-explorer]')) {
+    button.onclick = () => {
+        for (const tab of document.querySelectorAll('[data-explorer]')) {
+            const active = button === tab;
+            tab.setAttribute('aria-selected', String(active));
+            $(`${tab.dataset.explorer}-panel`).hidden = !active;
+        }
+    };
 }
 
 $('vanilla').onclick = () => run(downloadVanilla);
 $('fonts').onclick = () => run(downloadFonts);
-$('folder').onchange = e => run(() => openFolder(e.target.files));
-$('demo').onclick = () => run(async () => {
-    roots = ['/demo'];
-    load();
+$('folder').onchange = event => run(async () => {
+    await openFolder(event.target.files);
+    event.target.value = '';
 });
-$('search').oninput = filter;
-$('controls').onchange = e => {
-    try {
-        select(e.target.value);
-    } catch (err) {
-        diag(err.message);
+$('archive').onchange = event => run(async () => {
+    await openArchive(event.target.files[0]);
+    event.target.value = '';
+});
+$('demo').onclick = () => {
+    if (!busy && confirmReplace())
+        openExample();
+};
+$('new').onclick = () => {
+    if (!busy && confirmReplace()) {
+        setDocument(JSON.stringify(starter, null, 4), 'untitled.json', 'preview.main');
+        sourceEditor.focus();
     }
 };
-$('apply').onclick = () => {
-    try {
-        apply();
-    } catch (e) {
-        diag(e.message);
+$('open-json').onchange = event => run(async () => {
+    const file = event.target.files[0];
+    if (file && confirmReplace()) {
+        if (file.size > 2 * 1024 * 1024)
+            throw Error('Document exceeds 2 MiB');
+        setDocument(await file.text(), file.name);
+    }
+    event.target.value = '';
+});
+$('save').onclick = () => {
+    const url = URL.createObjectURL(new Blob([sourceEditor.value], { type: 'application/json' }));
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = documentName.endsWith('.json') || documentName.endsWith('.jsonc') ? documentName : `${selected || 'ui'}.json`;
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    sourceDirty = false;
+};
+$('search').oninput = filter;
+$('controls').onchange = event => {
+    if (!busy && confirmReplace()) {
+        try {
+            openDefinition(event.target.value);
+        } catch (error) {
+            compileError = error.message;
+            setCompileState(error.message, 'error');
+            updateDiagnostics();
+        }
+    } else {
+        event.target.value = selected;
+    }
+};
+$('entry').onchange = event => compileDocument(event.target.value);
+$('compile').onclick = () => { if (!busy) compileDocument(); };
+$('live').onchange = scheduleCompile;
+$('source').addEventListener('keydown', event => {
+    if ((event.ctrlKey || event.metaKey) && event.key === 'Enter') {
+        event.preventDefault();
+        if (!busy)
+            compileDocument();
+    }
+});
+$('apply').onclick = () => { if (!busy) apply(); };
+$('bindings').oninput = () => {
+    if ($('live').checked && !busy) {
+        clearTimeout(compileTimer);
+        compileTimer = setTimeout(() => {
+            if ($('compile-state').dataset.state === 'pending' || !selected)
+                compileDocument();
+            else
+                apply();
+        }, 320);
     }
 };
 $('play').onclick = () => {
@@ -566,8 +1084,39 @@ $('play').onclick = () => {
     $('play').textContent = playing ? 'Pause' : 'Play';
     dirty = true;
 };
-for (const id of ['width', 'height', 'scale'])
+for (const id of ['width', 'height', 'scale', 'guides'])
     $(id).onchange = () => dirty = true;
-roots = ['/demo'];
-load();
+for (const button of document.querySelectorAll('[data-tab]')) {
+    button.onclick = () => {
+        for (const tab of document.querySelectorAll('[data-tab]')) {
+            const active = button === tab;
+            tab.setAttribute('aria-selected', String(active));
+            $(`${tab.dataset.tab}-panel`).hidden = !active;
+        }
+    };
+}
+for (const button of document.querySelectorAll('[data-panel]')) {
+    if (button.tagName === 'BUTTON')
+        button.onclick = () => $('workspace').dataset.panel = button.dataset.panel;
+}
+new ResizeObserver(fitCanvas).observe(stage);
+canvas.addEventListener('webglcontextlost', event => {
+    event.preventDefault();
+    conduitAvailable = false;
+    setRenderer('software', 'Canvas fallback · WebGL context lost');
+    dirty = true;
+});
+roots = ['/custom', '/vanilla', '/demo'];
+try {
+    fs.mkdirTree('/custom');
+    fs.mkdirTree('/vanilla');
+    load();
+    setDocument(JSON.stringify(starter, null, 4), 'untitled.json', 'preview.main');
+    void prepareAssets();
+} catch (error) {
+    status('Could not initialize the editor');
+    compileError = error.message;
+    setCompileState(error.message, 'error');
+    updateDiagnostics();
+}
 requestAnimationFrame(tick);

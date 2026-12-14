@@ -44,6 +44,7 @@ class UiLibrary {
 
     void SetPackRoots(std::vector<std::string> roots);
     std::vector<std::string> References();
+    static std::shared_ptr<UiLibrary> WithDocument(std::shared_ptr<UiLibrary> base, json::Value document);
 
     const std::vector<std::string>& Problems() const {
         return problems;
@@ -75,6 +76,7 @@ class UiLibrary {
         uint64_t stamp = 0;
         std::string ns;
         const json::Value* document = nullptr;
+        bool replaceDefinitions = false;
     };
 
     struct Namespace {
@@ -92,6 +94,7 @@ class UiLibrary {
     std::vector<File> files;
     std::unordered_map<std::string, Namespace> namespaces;
     std::deque<json::Value> documents;
+    std::shared_ptr<UiLibrary> parentLibrary;
     Vars globals;
     bool globalsLoaded = false;
     bool packRoots = false;

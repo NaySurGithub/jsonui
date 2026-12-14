@@ -1,4 +1,5 @@
 #include "Presenter.hpp"
+#include <jsonui/detail/UiReference.hpp>
 #include <jsonui/jsonui.hpp>
 #include <jsonui/sprite.hpp>
 
@@ -7,7 +8,9 @@
 #include <filesystem>
 #include <memory>
 #include <optional>
+#include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #ifdef __EMSCRIPTEN__
@@ -18,11 +21,21 @@ EM_JS(float, measure_text, (const char* text, float scale, int font), {
     return Module.measureUiText ? Module.measureUiText(UTF8ToString(text), scale, font)
                                 : UTF8ToString(text).length * 6 * scale;
 });
+
+EM_JS(int, copy_pixels, (uint8_t* destination, size_t size), {
+    if (!Module.copyUiPixels)
+        return 0;
+    return Module.copyUiPixels(HEAPU8.subarray(destination, destination + size)) ? 1 : 0;
+});
 #else
 #define EXPORT
 
 float measure_text(const char* text, float scale, int) {
     return std::char_traits<char>::length(text) * 6 * scale;
+}
+
+int copy_pixels(uint8_t*, size_t) {
+    return 0;
 }
 #endif
 
@@ -35,7 +48,8 @@ std::unique_ptr<preview::Presenter> presenter;
 input_router input;
 std::string response;
 std::string error;
-std::vector<std::filesystem::path> roots;
+std::vector<uint8_t> framebuffer;
+value host_data = value::MakeObject();
 extent viewport{320, 180};
 
 value array(rect r) {
@@ -50,7 +64,7 @@ const char* answer(value result) {
     return response.c_str();
 }
 
-void install_services() {
+void install_services(screen& target) {
     services svc;
     svc.textWidth = [](const std::string& text, float scale, font_kind font) {
         return measure_text(text.c_str(), scale, int(font));
@@ -58,7 +72,93 @@ void install_services() {
     svc.lineHeight = [](float scale, font_kind font) {
         return (font == font_kind::Ten ? 11.f : 9.f) * scale;
     };
-    active->set_services(std::move(svc));
+    svc.textureSize = [](const std::string& name, int& w, int& h) {
+        auto asset = resources ? resources->texture(name) : std::nullopt;
+        if (!asset || !asset->width || !asset->height)
+            return false;
+        w = asset->width;
+        h = asset->height;
+        return true;
+    };
+    svc.textureBaseSize = [](const std::string& name, int& w, int& h) {
+        auto asset = resources ? resources->texture(name) : std::nullopt;
+        if (!asset || !asset->metadata.baseW || !asset->metadata.baseH)
+            return false;
+        w = asset->metadata.baseW;
+        h = asset->metadata.baseH;
+        return true;
+    };
+    svc.localize = [](const std::string& key) {
+        return resources ? resources->localize(key) : key;
+    };
+    target.set_services(std::move(svc));
+}
+
+value parse_object(const char* source) {
+    if (!source || std::string_view(source).size() > 2 * 1024 * 1024)
+        throw std::invalid_argument("Document is empty or exceeds 2 MiB");
+    value doc;
+    std::string message;
+    if (!value::Parse(source, doc, message))
+        throw std::invalid_argument(message);
+    if (!doc.IsObject())
+        throw std::invalid_argument("Expected a JSON object");
+    return doc;
+}
+
+void validate_host(const value& bag) {
+    for (const auto& [name, data] : bag.object) {
+        if (name.empty())
+            throw std::invalid_argument("Host data names cannot be empty");
+        if (name.starts_with('#') || name.starts_with('$'))
+            continue;
+        if (!data.IsArray() || data.array.size() > 16384)
+            throw std::invalid_argument("Collection '" + name + "' must be an array of objects");
+        for (const auto& row : data.array)
+            if (!row.IsObject())
+                throw std::invalid_argument("Collection '" + name + "' contains a non-object row");
+    }
+}
+
+void apply_host(screen& target, const value& next, const value& previous = value::MakeObject()) {
+    validate_host(next);
+    for (const auto& [name, data] : previous.object) {
+        if (next.Has(name))
+            continue;
+        if (name.starts_with('#'))
+            target.unset(name);
+        else if (name.starts_with('$'))
+            target.unset_variable(name);
+        else
+            target.set_collection(name, {});
+    }
+    for (const auto& [name, data] : next.object) {
+        if (name.starts_with('#'))
+            target.set(name, data);
+        else if (name.starts_with('$'))
+            target.set_variable(name, data);
+        else {
+            std::vector<bindings> rows;
+            rows.reserve(data.array.size());
+            for (const auto& row : data.array) {
+                bindings properties;
+                for (const auto& [key, item] : row.object)
+                    properties.emplace(key, item);
+                rows.push_back(std::move(properties));
+            }
+            target.set_collection(name, std::move(rows));
+        }
+    }
+}
+
+void activate(screen next, value data) {
+    install_services(next);
+    apply_host(next, data);
+    next.fire("screen.entrance");
+    next.layout(viewport);
+    active.emplace(std::move(next));
+    host_data = std::move(data);
+    ::input = {};
 }
 
 const char* events(const std::vector<input_event>& list) {
@@ -89,20 +189,42 @@ EXPORT const char* jsonui_preview_error() {
 EXPORT const char* jsonui_preview_load(const char* paths) {
     try {
         jsonui::value input;
-        if (!jsonui::value::Parse(paths, input, error) || !input.IsArray())
+        if (!jsonui::value::Parse(paths, input, error))
             return nullptr;
-        std::vector<std::filesystem::path> candidate;
-        for (const auto& v : input.array)
-            if (v.IsString())
-                candidate.emplace_back(v.string);
-        if (!ui.load_packs(candidate)) {
-            error = "No UI definitions found";
-            return nullptr;
+        auto read_paths = [](const value& list) {
+            if (!list.IsArray())
+                throw std::invalid_argument("Expected a list of resource directories");
+            std::vector<std::filesystem::path> result;
+            for (const auto& v : list.array) {
+                if (!v.IsString())
+                    throw std::invalid_argument("Resource directories must be strings");
+                result.emplace_back(v.string);
+            }
+            return result;
+        };
+        std::vector<std::filesystem::path> definition_roots, asset_roots;
+        if (input.IsArray()) {
+            definition_roots = read_paths(input);
+            asset_roots = definition_roots;
+        } else if (input.IsObject()) {
+            const auto* definitions = input.Find("ui");
+            const auto* assets = input.Find("assets");
+            if (!definitions || !assets)
+                throw std::invalid_argument("Expected ui and assets directory lists");
+            definition_roots = read_paths(*definitions);
+            asset_roots = read_paths(*assets);
+        } else {
+            throw std::invalid_argument("Expected resource directory lists");
         }
-        roots = std::move(candidate);
-        resources = std::make_unique<jsonui::assets>(roots);
-        active.reset();
-        ::input = {};
+        context next;
+        if (!definition_roots.empty())
+            next.load_packs(std::move(definition_roots));
+        auto next_resources = std::make_unique<jsonui::assets>(std::move(asset_roots));
+        next_resources->load_language("en_US");
+        ui = std::move(next);
+        resources = std::move(next_resources);
+        if (active)
+            active->invalidate();
         auto result = jsonui::value::MakeObject();
         auto definitions = jsonui::value::MakeArray();
         for (const auto& def : ui.definitions())
@@ -121,11 +243,7 @@ EXPORT const char* jsonui_preview_load(const char* paths) {
 
 EXPORT int jsonui_preview_create(const char* name) {
     try {
-        auto next = ui.create(name);
-        active.emplace(std::move(next));
-        ::input = {};
-        install_services();
-        active->fire("screen.entrance");
+        activate(ui.create(name), host_data);
         return 1;
     } catch (const std::exception& e) {
         error = e.what();
@@ -133,35 +251,86 @@ EXPORT int jsonui_preview_create(const char* name) {
     }
 }
 
+EXPORT const char* jsonui_preview_definition(const char* name) {
+    try {
+        response = ui.definition_document(name).Dump(4);
+        return response.c_str();
+    } catch (const std::exception& e) {
+        error = e.what();
+        return nullptr;
+    }
+}
+
+EXPORT const char* jsonui_preview_compile(const char* source, const char* preferred, const char* bindings) {
+    try {
+        auto doc = parse_object(source);
+        auto data = parse_object(bindings);
+        validate_host(data);
+        if (!doc.Has("namespace") && (doc.Has("type") || doc.Has("controls"))) {
+            auto wrapped = value::MakeObject();
+            wrapped.Set("namespace", value("preview"));
+            wrapped.Set("main", std::move(doc));
+            doc = std::move(wrapped);
+        }
+        const auto* space = doc.Find("namespace");
+        if (!space || !space->IsString() || space->string.empty() || space->string.contains('.'))
+            throw std::invalid_argument("Add a nonempty namespace, or paste a single control object");
+        auto choices = value::MakeArray();
+        std::string selected, first_screen;
+        for (const auto& [key, def] : doc.object) {
+            if (key == "namespace" || !def.IsObject())
+                continue;
+            const auto name = engine::reference::SplitName(key);
+            if (name.empty() || name.contains('/') || name.starts_with('$'))
+                continue;
+            const auto* type = def.Find("type");
+            const auto* anim = def.Find("anim_type");
+            if (anim && !type)
+                continue;
+            const auto full = space->string + "." + name;
+            choices.Push(value(full));
+            if (selected.empty())
+                selected = full;
+            if (type && type->StringOr("") == "screen" && first_screen.empty())
+                first_screen = full;
+        }
+        if (selected.empty())
+            throw std::invalid_argument("No controls found in the document");
+        if (!first_screen.empty())
+            selected = first_screen;
+        for (const auto& choice : choices.array)
+            if (preferred && choice.string == preferred)
+                selected = choice.string;
+        activate(ui.create_document(std::move(doc), selected), std::move(data));
+        auto result = value::MakeObject();
+        result.Set("selected", value(selected));
+        result.Set("definitions", std::move(choices));
+        return answer(std::move(result));
+    } catch (const std::exception& e) {
+        error = e.what();
+        return nullptr;
+    }
+}
+
 EXPORT int jsonui_preview_bindings(const char* json) {
     if (!active)
         return 0;
     try {
-        jsonui::value bag;
-        if (!jsonui::value::Parse(json, bag, error) || !bag.IsObject())
-            return 0;
-        for (const auto& [name, v] : bag.object) {
-            if (name.starts_with('#'))
-                active->set(name, v);
-            else if (name.starts_with('$'))
-                active->set_variable(name, v);
-            else if (v.IsArray()) {
-                std::vector<bindings> rows;
-                for (const auto& row : v.array)
-                    if (row.IsObject()) {
-                        bindings b;
-                        for (const auto& [k, x] : row.object)
-                            b.emplace(k, x);
-                        rows.push_back(std::move(b));
-                    }
-                active->set_collection(name, std::move(rows));
-            }
-        }
+        auto data = parse_object(json);
+        apply_host(*active, data, host_data);
+        host_data = std::move(data);
         return 1;
     } catch (const std::exception& e) {
         error = e.what();
         return 0;
     }
+}
+
+EXPORT void jsonui_preview_refresh_language() {
+    if (resources)
+        resources->load_language("en_US");
+    if (active)
+        active->invalidate();
 }
 
 EXPORT void jsonui_preview_invalidate() {
@@ -203,7 +372,7 @@ EXPORT const char* jsonui_preview_frame(float width, float height, double dt) {
             if (draw.kind == command_kind::image) {
                 if (const auto* ref = c.properties.Find("texture"); ref && ref->IsString()) {
                     node.Set("texture", *ref);
-                    if (auto tex = resources->texture(ref->string)) {
+                    if (auto tex = resources ? resources->texture(ref->string) : std::nullopt) {
                         node.Set("file", value(tex->path.generic_string()));
                         auto quads = value::MakeArray();
                         for (const auto& quad : sprite_geometry(c, *tex)) {
@@ -223,6 +392,11 @@ EXPORT const char* jsonui_preview_frame(float width, float height, double dt) {
             missing.Push(value(name));
         result.Set("draws", std::move(commands));
         result.Set("missing", std::move(missing));
+        auto unresolved = value::MakeArray();
+        for (const auto& name : active->report().unresolvedVariables)
+            unresolved.Push(value(name));
+        result.Set("unresolved", std::move(unresolved));
+        result.Set("control_count", value(int(frame.controls.size())));
         result.Set("animating", value(active->animating()));
         return answer(std::move(result));
     } catch (const std::exception& e) {
@@ -283,11 +457,16 @@ EXPORT const char* jsonui_preview_scroll(float x, float y, float amount) {
     return events(::input.scroll(active->layout(viewport), x, y, amount));
 }
 
-EXPORT int jsonui_preview_present(unsigned w, unsigned h, const uint8_t* bytes, size_t size) {
+EXPORT int jsonui_preview_present(unsigned w, unsigned h) {
     try {
+        if (!w || !h || w > 4096 || h > 4096)
+            return 0;
+        framebuffer.resize(size_t(w) * h * 4);
+        if (!copy_pixels(framebuffer.data(), framebuffer.size()))
+            return 0;
         if (!presenter)
             presenter = std::make_unique<preview::Presenter>();
-        return presenter->present(w, h, std::span(bytes, size));
+        return presenter->present(w, h, framebuffer);
     } catch (const std::exception& e) {
         error = e.what();
         return 0;

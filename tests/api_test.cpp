@@ -85,5 +85,24 @@ int main() {
     CHECK(jsonui::value::Parse("\xef\xbb\xbf{\"z\":1, /* comment */ \"a\":\"\\u2764\",}", val, error));
     CHECK(val.object[0].first == "z" && val.object[1].first == "a");
     CHECK(!jsonui::value::Parse("{\"a\":1} garbage", val, error));
+    jsonui::context scratch;
+    CHECK(scratch.definitions().empty());
+    CHECK(jsonui::value::Parse(
+        R"({"namespace":"scratch","main":{"type":"screen","controls":[{"label":{"type":"label","text":"Standalone UI","size":[80,12]}},{"icon":{"type":"image","size":[16,16],"texture":"textures/ui/icon"}}]}})",
+        val, error));
+    auto independent = scratch.create_document(val, "scratch.main");
+    const auto& independent_frame = independent.layout({320, 180});
+    CHECK(independent_frame.controls.size() == 3);
+    CHECK(independent_frame.draws.size() == 2);
+    CHECK(independent_frame.controls[1].text == "Standalone UI");
+    CHECK(scratch.definitions().empty());
+    CHECK(independent.report().missingControls.empty());
+    CHECK(jsonui::value::Parse(
+        R"({"namespace":"scratch","main":{"type":"panel","controls":[{"caption@demo.template":{}}]}})", val,
+        error));
+    auto overlay = ctx.create_document(std::move(val), "scratch.main");
+    overlay.set<"#name">("Live edit");
+    CHECK(overlay.layout({320, 180}).controls[1].text == "Live edit");
+    CHECK(ctx.definitions().size() == 2);
     std::cout << "pack manifest, merge, template API, binding cache, hit-test, reload, JSONC checks passed\n";
 }

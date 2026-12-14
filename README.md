@@ -45,7 +45,7 @@ Supply the bindings and custom renderers expected by the selected resource pack.
 ./build/jsonui-inspect examples/demo demo.widgets 320 180
 ```
 
-The browser preview uses Conduit and Emscripten. In repository Settings > Pages, select GitHub Actions as the publishing source, then run the web preview workflow. Pages must be enabled by a repository administrator before deployment. It supports a local resource-pack directory and on-demand vanilla resource and font downloads. Set `JSONUI_CONDUIT_REF` to pin the Conduit revision.
+The browser preview uses Conduit and Emscripten. In repository Settings > Pages, select GitHub Actions as the publishing source, then run the web preview workflow. Pages must be enabled by a repository administrator before deployment. The editor starts with a standalone JSON UI document and automatically indexes Minecraft textures and loads basic fonts. Textures are fetched on demand. Imported textures, resource packs, and vanilla UI templates are optional. Source edits compile live without overwriting the last valid preview. Set `JSONUI_CONDUIT_REF` to pin the Conduit revision.
 
 ```sh
 emcmake cmake -S . -B build-web -G Ninja -DCMAKE_BUILD_TYPE=Release \

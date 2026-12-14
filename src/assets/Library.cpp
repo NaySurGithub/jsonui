@@ -4,6 +4,7 @@
 #include "jsonui/detail/UiReference.hpp"
 #include <deque>
 #include <optional>
+#include <stdexcept>
 
 #include <algorithm>
 #include <cctype>
@@ -210,6 +211,7 @@ void UiLibrary::SetPackRoots(std::vector<std::string> r) {
 bool UiLibrary::Scan() {
     files.clear();
     namespaces.clear();
+    parentLibrary.reset();
     documents.clear();
     globals.clear();
     globalsLoaded = false;
@@ -443,7 +445,7 @@ void UiLibrary::LoadNamespace(const std::string& nsName, Namespace& ns) {
                 documents.push_back(std::move(patched));
                 def.json = &documents.back();
                 def.key = existing->second.key;
-            } else if (existing != ns.defs.end() &&
+            } else if (!file.replaceDefinitions && existing != ns.defs.end() &&
                        (!member.first.contains('@') || member.first == existing->second.key)) {
 
                 json::Value merged = *existing->second.json;
@@ -456,6 +458,31 @@ void UiLibrary::LoadNamespace(const std::string& nsName, Namespace& ns) {
             ns.defs[name] = def;
         }
     }
+}
+
+std::shared_ptr<UiLibrary> UiLibrary::WithDocument(std::shared_ptr<UiLibrary> base, json::Value document) {
+    const auto* nsValue = document.Find("namespace");
+    if (!nsValue || !nsValue->IsString() || nsValue->string.empty())
+        throw std::invalid_argument("jsonui: document requires a namespace");
+    const auto ns = nsValue->string;
+    auto result = std::make_shared<UiLibrary>();
+    if (base) {
+        result->roots = base->roots;
+        result->files = base->files;
+        result->namespaces = base->namespaces;
+        result->globals = base->GlobalVariables();
+        result->packRoots = base->packRoots;
+        result->parentLibrary = std::move(base);
+    }
+    result->globalsLoaded = true;
+    result->documents.push_back(std::move(document));
+    auto& space = result->namespaces[ns];
+    space.files.push_back(result->files.size());
+    space.loaded = false;
+    space.defs.clear();
+    space.nested.clear();
+    result->files.push_back({"<editor>", "<editor>", 0, 0, ns, &result->documents.back(), true});
+    return result;
 }
 
 std::vector<std::string> UiLibrary::References() {

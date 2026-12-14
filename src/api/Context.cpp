@@ -228,6 +228,34 @@ std::vector<std::string> context::definitions() {
     return p->lib ? p->lib->References() : std::vector<std::string>{};
 }
 
+value context::definition_document(std::string_view reference) {
+    const auto dot = reference.find('.');
+    if (!p->lib || dot == std::string_view::npos)
+        throw std::invalid_argument("jsonui: unknown control " + std::string(reference));
+    const auto* def =
+        p->lib->Find(std::string(reference.substr(0, dot)), std::string(reference.substr(dot + 1)));
+    if (!def)
+        throw std::invalid_argument("jsonui: unknown control " + std::string(reference));
+    auto doc = value::MakeObject();
+    doc.Set("namespace", value(def->ns));
+    doc.Set(def->key, *def->json);
+    return doc;
+}
+
+screen context::create_document(value document, std::string_view reference, bindings variables) {
+    auto lib = library::WithDocument(p->lib, std::move(document));
+    const auto dot = reference.find('.');
+    if (dot == std::string_view::npos ||
+        !lib->Find(std::string(reference.substr(0, dot)), std::string(reference.substr(dot + 1))))
+        throw std::invalid_argument("jsonui: unknown control " + std::string(reference));
+    auto state = std::make_unique<screen::impl>();
+    state->lib = std::move(lib);
+    state->reference = reference;
+    state->variables = std::move(variables);
+    state->resources = p->resources;
+    return screen(std::move(state));
+}
+
 screen context::create(std::string_view reference, bindings variables) {
     if (!p->lib)
         throw std::logic_error("jsonui: load a resource pack first");
@@ -283,6 +311,13 @@ void screen::set_variable(std::string_view name, value v) {
         throw std::invalid_argument("jsonui: variable name must start with $");
     if (assign(p->variables, name, std::move(v)))
         p->dirty = p->compile_dirty = true;
+}
+
+bool screen::unset_variable(std::string_view name) {
+    if (!p->variables.erase(std::string(name)))
+        return false;
+    p->dirty = p->compile_dirty = true;
+    return true;
 }
 
 void screen::set_collection(std::string_view name, std::vector<bindings> rows) {

@@ -1,49 +1,106 @@
 <!doctype html>
 <html lang="en">
 <head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width,initial-scale=1">
-  <title>jsonui preview</title>
-  <link rel="stylesheet" href="style.css">
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width,initial-scale=1">
+    <title>JSON UI Preview</title>
+    <link rel="stylesheet" href="style.css">
 </head>
 <body>
-  <header><strong>jsonui</strong><span>Resource pack preview</span><span id="status" role="status">Starting WebAssembly...</span></header>
-  <main>
-    <aside>
-      <h2>Resource packs</h2>
-      <button id="vanilla">Download vanilla UI and fonts</button>
-      <button id="fonts">Download additional Minecraft font assets</button>
-      <label class="file">Add a resource-pack folder<input type="file" id="folder" webkitdirectory multiple></label>
-      <button id="demo">Open example</button>
-      <h2>Control</h2>
-      <input id="search" placeholder="Filter controls" aria-label="Filter controls">
-      <select id="controls" size="15" aria-label="Control definitions"></select>
-    </aside>
-    <section class="preview">
-      <div class="toolbar">
-        <label>Width <input id="width" type="number" min="64" max="4096" value="960"></label>
-        <label>Height <input id="height" type="number" min="64" max="4096" value="540"></label>
-        <label>GUI scale <select id="scale"><option>1</option><option selected>2</option><option>3</option><option>4</option></select></label>
-        <button id="play">Pause</button>
-      </div>
-      <div class="stage">
-        <canvas id="canvas" width="960" height="540" tabindex="0" aria-label="JSON UI preview"></canvas>
-        <textarea id="text-input" class="input-proxy" tabindex="-1" aria-label="Preview text field" autocomplete="off" spellcheck="false"></textarea>
-      </div>
-      <p id="renderer">Conduit / WebGL 2 presentation · browser image and font rasterization</p>
-    </section>
-    <aside>
-      <h2>Host data</h2>
-      <textarea id="bindings" spellcheck="false" aria-label="Binding values">{
-  "#caption": "Hello, jsonui!"
-}</textarea>
-      <button id="apply">Apply bindings</button>
-      <h2>Diagnostics</h2>
-      <pre id="diagnostics"></pre>
-      <h2>Input events</h2>
-      <pre id="events"></pre>
-    </aside>
-  </main>
-  <script type="module" src="preview.js"></script>
+    <header class="header">
+        <h1>JSON UI Preview</h1>
+        <span class="header-separator"></span>
+        <span id="status" role="status">Starting WebAssembly...</span>
+        <nav class="mobile-nav" aria-label="Workspace panels">
+            <button data-panel="explorer">Packs</button>
+            <button data-panel="editor">Editor</button>
+            <button data-panel="preview">Preview</button>
+        </nav>
+    </header>
+    <main class="workspace" id="workspace" data-panel="editor">
+        <aside class="explorer" aria-label="Resource packs and controls">
+            <section class="pack-actions">
+                <h2>Assets</h2>
+                <p id="asset-state" class="muted" role="status">Preparing Minecraft textures and fonts...</p>
+                <button id="asset-retry">Reload Minecraft assets</button>
+                <label class="file-button">Add custom textures<input type="file" id="texture-files" accept=".png,.tga,.json" multiple></label>
+                <details class="pack-options">
+                    <summary>Optional resource packs</summary>
+                    <button id="vanilla">Import vanilla UI templates</button>
+                    <button id="fonts">Load additional fonts</button>
+                    <label class="file-button">Add pack folder<input type="file" id="folder" webkitdirectory multiple></label>
+                    <label class="file-button">Add pack archive<input type="file" id="archive" accept=".zip,.mcpack"></label>
+                    <button id="demo">Open widget example</button>
+                    <p id="packs" class="muted">No UI templates imported</p>
+                </details>
+            </section>
+            <section class="control-browser">
+                <div class="tabs explorer-tabs" role="tablist" aria-label="Asset browser">
+                    <button id="tab-textures" role="tab" aria-selected="true" aria-controls="textures-panel" data-explorer="textures">Textures</button>
+                    <button id="tab-controls" role="tab" aria-selected="false" aria-controls="controls-panel" data-explorer="controls">Templates</button>
+                </div>
+                <section id="textures-panel" class="explorer-list" role="tabpanel" aria-labelledby="tab-textures">
+                    <input id="texture-search" placeholder="Search texture paths" aria-label="Search texture paths">
+                    <select id="textures" size="12" aria-label="Texture paths"></select>
+                    <button id="insert-texture" disabled>Insert texture path</button>
+                    <p id="texture-count" class="muted"></p>
+                </section>
+                <section id="controls-panel" class="explorer-list" role="tabpanel" aria-labelledby="tab-controls" hidden>
+                    <input id="search" placeholder="Filter definitions" aria-label="Filter definitions">
+                    <select id="controls" size="12" aria-label="Control definitions"></select>
+                    <span id="control-count" class="muted">No templates imported</span>
+                </section>
+            </section>
+        </aside>
+        <section class="editor-pane" aria-label="JSON UI source editor">
+            <div class="pane-heading"><h2>JSON UI</h2><span id="document-name" class="muted">New document</span></div>
+            <div class="toolbar editor-toolbar">
+                <button id="new">New</button>
+                <label class="file-button">Open JSON<input type="file" id="open-json" accept=".json,.jsonc,application/json"></label>
+                <button id="save">Download</button>
+                <label class="live-control"><input type="checkbox" id="live" checked> Live</label>
+                <button id="compile" class="primary">Run</button>
+            </div>
+            <div class="code-editor" id="source-editor">
+                <pre id="line-numbers" class="line-numbers" aria-hidden="true"></pre>
+                <div class="code-content">
+                    <pre id="highlight" class="highlight" aria-hidden="true"></pre>
+                    <textarea id="source" aria-label="JSON UI source" spellcheck="false" autocapitalize="off" autocomplete="off" wrap="off"></textarea>
+                </div>
+            </div>
+            <div class="editor-footer"><span id="compile-state" role="status">Ready</span><span id="cursor-position" class="muted">Ln 1, Col 1</span></div>
+        </section>
+        <section class="preview-pane" aria-label="Rendered preview">
+            <div class="pane-heading"><h2>Preview</h2><select id="entry" aria-label="Preview entry control"></select></div>
+            <div class="toolbar preview-toolbar">
+                <label>Width <input id="width" type="number" min="64" max="4096" value="960"></label>
+                <label>Height <input id="height" type="number" min="64" max="4096" value="540"></label>
+                <label>Scale <select id="scale"><option>1</option><option selected>2</option><option>3</option><option>4</option></select></label>
+                <button id="play">Pause</button>
+                <label class="live-control"><input id="guides" type="checkbox" checked> Guides</label>
+            </div>
+            <div class="stage" id="stage" data-renderer="software" tabindex="0" aria-label="Interactive JSON UI preview">
+                <canvas id="canvas" width="960" height="540" aria-hidden="true"></canvas>
+                <canvas id="surface" width="960" height="540" aria-hidden="true"></canvas>
+                <div id="empty" class="empty-state" hidden></div>
+                <textarea id="text-input" class="input-proxy" tabindex="-1" aria-label="Preview text field" autocomplete="off" spellcheck="false"></textarea>
+            </div>
+            <div class="render-footer"><span id="renderer">Starting renderer...</span><span id="draw-count" class="muted"></span></div>
+            <div class="inspector">
+                <div class="tabs" role="tablist" aria-label="Preview inspector">
+                    <button role="tab" aria-selected="true" aria-controls="host-panel" id="tab-host" data-tab="host">Host data</button>
+                    <button role="tab" aria-selected="false" aria-controls="diagnostics-panel" id="tab-diagnostics" data-tab="diagnostics">Diagnostics</button>
+                    <button role="tab" aria-selected="false" aria-controls="events-panel" id="tab-events" data-tab="events">Input events</button>
+                </div>
+                <section class="tab-panel host-panel" id="host-panel" role="tabpanel" aria-labelledby="tab-host">
+                    <textarea id="bindings" spellcheck="false" aria-label="Host bindings">{}</textarea>
+                    <div class="host-toolbar"><span class="muted">#bindings, $variables and collection arrays</span><button id="apply">Apply</button></div>
+                </section>
+                <section class="tab-panel" id="diagnostics-panel" role="tabpanel" aria-labelledby="tab-diagnostics" hidden><pre id="diagnostics" aria-live="polite"></pre></section>
+                <section class="tab-panel" id="events-panel" role="tabpanel" aria-labelledby="tab-events" hidden><pre id="events"></pre></section>
+            </div>
+        </section>
+    </main>
+    <script type="module" src="preview.js"></script>
 </body>
 </html>

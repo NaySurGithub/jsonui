@@ -84,7 +84,7 @@
             {
                 "track": {
                     "type": "image",
-                    "texture": "textures/ui/track",
+                    "texture": "textures/jsonui_preview/track",
                     "size": [
                         "100%",
                         6
@@ -94,7 +94,7 @@
             {
                 "track_hover": {
                     "type": "image",
-                    "texture": "textures/ui/track_hover",
+                    "texture": "textures/jsonui_preview/track_hover",
                     "size": [
                         "100%",
                         6
@@ -105,7 +105,7 @@
             {
                 "progress": {
                     "type": "image",
-                    "texture": "textures/ui/progress",
+                    "texture": "textures/jsonui_preview/progress",
                     "size": [
                         "100%",
                         6
@@ -126,7 +126,7 @@
                         {
                             "rest": {
                                 "type": "image",
-                                "texture": "textures/ui/thumb",
+                                "texture": "textures/jsonui_preview/thumb",
                                 "size": [
                                     12,
                                     16
@@ -136,7 +136,7 @@
                         {
                             "hover": {
                                 "type": "image",
-                                "texture": "textures/ui/thumb_hover",
+                                "texture": "textures/jsonui_preview/thumb_hover",
                                 "size": [
                                     12,
                                     16
@@ -163,7 +163,7 @@
                         {
                             "bg": {
                                 "type": "image",
-                                "texture": "textures/ui/panel",
+                                "texture": "textures/jsonui_preview/panel",
                                 "size": [
                                     186,
                                     112
@@ -241,7 +241,7 @@
                                     {
                                         "edit_bg": {
                                             "type": "image",
-                                            "texture": "textures/ui/track",
+                                            "texture": "textures/jsonui_preview/track",
                                             "size": [
                                                 "100%",
                                                 "100%"
@@ -281,7 +281,7 @@
                                     {
                                         "track": {
                                             "type": "image",
-                                            "texture": "textures/ui/track",
+                                            "texture": "textures/jsonui_preview/track",
                                             "size": [
                                                 6,
                                                 "100%"
@@ -291,7 +291,7 @@
                                     {
                                         "track_hover": {
                                             "type": "image",
-                                            "texture": "textures/ui/track_hover",
+                                            "texture": "textures/jsonui_preview/track_hover",
                                             "size": [
                                                 6,
                                                 "100%"
@@ -302,7 +302,7 @@
                                     {
                                         "progress": {
                                             "type": "image",
-                                            "texture": "textures/ui/progress",
+                                            "texture": "textures/jsonui_preview/progress",
                                             "size": [
                                                 6,
                                                 "100%"
@@ -323,7 +323,7 @@
                                                 {
                                                     "rest": {
                                                         "type": "image",
-                                                        "texture": "textures/ui/thumb",
+                                                        "texture": "textures/jsonui_preview/thumb",
                                                         "size": [
                                                             16,
                                                             12
@@ -333,7 +333,7 @@
                                                 {
                                                     "hover": {
                                                         "type": "image",
-                                                        "texture": "textures/ui/thumb_hover",
+                                                        "texture": "textures/jsonui_preview/thumb_hover",
                                                         "size": [
                                                             16,
                                                             12

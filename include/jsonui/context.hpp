@@ -58,6 +58,8 @@ class context {
     bool changed() const;
     const std::vector<std::string>& diagnostics() const;
     std::vector<std::string> definitions();
+    value definition_document(std::string_view reference);
+    screen create_document(value document, std::string_view reference, bindings variables = {});
     screen create(std::string_view reference, bindings variables = {});
     template <fixed_string Name> screen create(bindings variables = {});
 
@@ -102,6 +104,7 @@ class screen {
 
     bool unset(std::string_view name);
     void set_variable(std::string_view name, value v);
+    bool unset_variable(std::string_view name);
     void set_collection(std::string_view name, std::vector<bindings> rows);
     void set_collection_rows(std::string_view name, std::vector<collection_row> rows);
     void set_factory(std::string_view name, std::vector<factory_item> items);
