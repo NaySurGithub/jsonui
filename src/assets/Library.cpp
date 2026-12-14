@@ -34,6 +34,13 @@ std::string SplitName(const std::string& key, std::string* ref) {
 using reference::SplitName;
 
 namespace {
+std::string FoldAscii(std::string name) {
+    for (auto& c : name)
+        if (c >= 'A' && c <= 'Z')
+            c = static_cast<char>(c + ('a' - 'A'));
+    return name;
+}
+
 std::string ElementName(const json::Value& element) {
     if (element.IsObject() && !element.ObjectOrEmpty().empty())
         return SplitName(element.ObjectOrEmpty()[0].first);
@@ -221,6 +228,23 @@ bool UiLibrary::Scan() {
             }
         }
         std::ranges::sort(found);
+        // Bedrock's registry can use different casing from an actual file. Prefer exact
+        // spelling, and permit a case-only match only when it is unambiguous.
+        std::unordered_map<std::string, std::optional<std::string>> folded;
+        for (const auto& path : found) {
+            auto [it, inserted] = folded.try_emplace(FoldAscii(path), path);
+            if (!inserted && it->second != path)
+                it->second.reset();
+        }
+        const auto resolve = [&](const std::string& rel) -> std::optional<std::string> {
+            std::error_code exactError;
+            if (std::binary_search(found.begin(), found.end(), rel) ||
+                fs::is_regular_file(root / rel, exactError))
+                return rel;
+            if (const auto it = folded.find(FoldAscii(rel)); it != folded.end())
+                return it->second;
+            return {};
+        };
         const auto defs = ui / "_ui_defs.json";
         const auto global = ui / "_global_variables.json";
         for (const auto& rel : found) {
@@ -257,7 +281,7 @@ bool UiLibrary::Scan() {
                         auto rel = normalized.generic_string();
                         add(rel);
                         registerPath(rel);
-                        if (!fs::is_regular_file(root / rel, ec) && !fileNamespaces.contains(rel))
+                        if (!resolve(rel) && !fileNamespaces.contains(rel))
                             problems.push_back(defs.string() + ": missing " + rel);
                     }
                 } else
@@ -271,8 +295,12 @@ bool UiLibrary::Scan() {
                 if (packRoots)
                     registerPath(rel);
             }
+        std::unordered_set<std::string> processed;
         for (const auto& rel : order) {
-            const auto path = root / rel;
+            const auto actual = resolve(rel);
+            if (!actual || !processed.insert(*actual).second)
+                continue;
+            const auto path = root / *actual;
             if (path == defs || path == global || !fs::is_regular_file(path, ec))
                 continue;
 
@@ -288,7 +316,7 @@ bool UiLibrary::Scan() {
                 continue;
             }
             const auto name = path.string();
-            if (!std::binary_search(found.begin(), found.end(), rel))
+            if (!std::binary_search(found.begin(), found.end(), *actual))
                 stamps.emplace_back(name, Stamp(name));
             json::Value doc;
             std::string text, error;
@@ -300,12 +328,15 @@ bool UiLibrary::Scan() {
             if (const auto* n = doc.Find("namespace"); n && n->IsString())
                 ns = n->StringOrEmpty();
             if (ns.empty()) {
-                const auto inherited = fileNamespaces.find(rel);
+                auto inherited = fileNamespaces.find(rel);
+                if (inherited == fileNamespaces.end())
+                    inherited = fileNamespaces.find(*actual);
                 if (inherited == fileNamespaces.end())
                     continue;
                 ns = inherited->second;
             }
             fileNamespaces[rel] = ns;
+            fileNamespaces[*actual] = ns;
             documents.push_back(std::move(doc));
             files.push_back({rel, name, r, Stamp(name), ns, &documents.back()});
         }

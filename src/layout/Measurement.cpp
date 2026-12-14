@@ -153,6 +153,7 @@ void Evaluator::Intrinsic(LNode& n, float pw, const Dim& wd, float& iw, float& i
 
 float Evaluator::FontScale(const LNode& n) const {
     float scale = static_cast<float>(n.Num("font_scale_factor", 1.0));
+    scale = std::isfinite(scale) ? std::clamp(scale, 0.f, 64.f) : 1.f;
     const std::string size = n.Str("font_size", "normal");
     if (size == "small")
         scale *= 0.5f;

@@ -3,6 +3,9 @@ import { zipReader } from './zip.js';
 import { createEditor } from './editor.js';
 import { MinecraftFonts, fontKind } from './fonts.js';
 import { createMonacoEditor } from './monaco-editor.js';
+import { packEntries, validRelative, previewRaster, caseIndex, casePath } from './pack-import.js';
+import { hostPayload } from './preview-data.js';
+import { localUiArchive } from './preview-config.js';
 const $ = id => document.getElementById(id);
 const canvas = $('canvas');
 const surface = $('surface');
@@ -32,11 +35,15 @@ const fontFaces = new Map();
 const fontPages = new Map();
 const minecraftFonts = new MinecraftFonts(requestFontPage);
 let fontFallbackTask;
+let fontRefreshQueue = Promise.resolve();
 let fontGeneration = 0;
-let manifest, assetPaths = new Set(), roots = [], definitionRoots = [], definitions = [];
+let manifest, assetPaths = new Set(), assetCase = new Map(), roots = [], definitionRoots = [], definitions = [];
 let playing = true, dirty = true, selected = '', busy = false;
-let indexTask, fontTask;
+let indexTask, fontTask, vanillaTask;
+const uiFiles = new Map();
+let virtualWidth = 960, virtualHeight = 540;
 const localTextures = new Set();
+let lastDpr = window.devicePixelRatio || 1;
 let lastTime = 0, frame = null, serial = 0;
 let documentName = 'New document', sourceDirty = false, compileTimer = 0, compileError = '', runtimeError = '';
 let packDiagnostics = [], rendererFailures = 0, conduitAvailable = true;
@@ -85,7 +92,8 @@ function invalidate() {
     dirty = true;
 }
 async function vanillaFile(path) {
-    if (!assetPaths.has(path))
+    path = casePath(assetPaths, assetCase, path);
+    if (!path)
         return false;
     if (downloads.has(path))
         return downloads.get(path);
@@ -116,6 +124,7 @@ async function ensureAssetIndex() {
             if (!/^[a-f0-9]{40}$/.test(index.ref) || index.repository !== 'Mojang/bedrock-samples' || !Array.isArray(index.files))
                 throw Error('Invalid asset manifest');
             assetPaths = new Set(index.files.filter(path => typeof path === 'string' && validRelative(path)));
+            assetCase = caseIndex(assetPaths);
             manifest = index;
             remoteFailures.clear();
             filterTextures();
@@ -152,28 +161,26 @@ async function prepareAssets() {
             await ensureAssetIndex();
             const wanted = [...assetPaths].filter(path =>
                 /^(?:font|fonts|textures\/font)\/[^/]+\.(?:ttf|otf|woff2)$/i.test(path) ||
-                /^(?:font|textures\/font)\/(?:default8|ascii)\.png$/i.test(path) ||
+                /^(?:font|textures\/font)\/(?:default8|glyph_00|ascii)\.png$/i.test(path) ||
                 path === 'texts/en_US.lang' || path === 'texts/en_GB.lang');
             const failed = await fetchVanillaFiles(wanted, (done, total) =>
                 assetStatus(`Loading fonts and text: ${done}/${total}`));
             call('refresh_language', null);
             await loadFonts();
             if (!minecraftFonts.ready) {
-                assetStatus('Downloading official Minecraft bitmap fonts...');
+                assetStatus('Bedrock font unavailable · fetching Java bitmap fallback...');
                 await downloadFonts().catch(error => {
                     packDiagnostics.push(`Minecraft font download failed: ${error.message}`);
                     updateDiagnostics();
                 });
             }
-            assetStatus(minecraftFonts.ready ? 'Minecraft font ready · textures loaded as needed' :
-                'Minecraft font unavailable · import a font or retry');
+            assetStatus(`${minecraftFonts.description} · textures loaded as needed`);
             if (failed || !minecraftFonts.ready)
                 fontTask = undefined;
         })().catch(async error => {
             if (!minecraftFonts.ready)
                 await downloadFonts().catch(fontError => console.warn(fontError));
-            assetStatus(minecraftFonts.ready ? 'Minecraft font ready · asset index unavailable' :
-                'Minecraft assets unavailable · import a pack or retry');
+            assetStatus(`${minecraftFonts.description} · asset index unavailable`);
             console.warn(error);
             fontTask = undefined;
         });
@@ -182,18 +189,28 @@ async function prepareAssets() {
 }
 
 async function downloadVanilla() {
-    await ensureAssetIndex();
-    const wanted = [...assetPaths].filter(path => path.startsWith('ui/'));
-    const failed = await fetchVanillaFiles(wanted, (done, total) =>
-        status(`Importing vanilla UI templates: ${done}/${total}`));
-    if (!definitionRoots.includes('/vanilla'))
-        definitionRoots.push('/vanilla');
-    await prepareAssets();
-    load();
-    if (failed) {
-        packDiagnostics.push(`${failed} vanilla UI downloads failed.`);
-        updateDiagnostics();
+    if (!vanillaTask) {
+        vanillaTask = (async () => {
+            await ensureAssetIndex();
+            const wanted = [...assetPaths].filter(path => path.startsWith('ui/') && path.endsWith('.json'));
+            if (!wanted.length)
+                throw Error('No vanilla UI definitions in the asset index');
+            const failed = await fetchVanillaFiles(wanted, (done, total) =>
+                status(`Loading vanilla UI templates: ${done}/${total}`));
+            const available = wanted.filter(path => fs.analyzePath(`/vanilla/${path}`).exists);
+            if (!available.length)
+                throw Error('Vanilla UI templates could not be downloaded');
+            uiFiles.set('/vanilla', available);
+            if (!definitionRoots.includes('/vanilla'))
+                definitionRoots.push('/vanilla');
+            load();
+            if (failed) {
+                packDiagnostics.push(`${failed} vanilla UI downloads failed. Use Reload or import your UI ZIP.`);
+                updateDiagnostics();
+            }
+        })().finally(() => { vanillaTask = undefined; });
     }
+    return vanillaTask;
 }
 
 let textureNames = [];
@@ -251,45 +268,37 @@ async function addTextures(files) {
     invalidate();
 }
 
-function validRelative(path) {
-    return path && !path.startsWith('/') && !/[\\:\0]/.test(path) &&
-        path.split('/').every(part => part && part !== '..' && part !== '.');
-}
-
 async function addPack(entries, name) {
     const pack = `/packs/${++serial}`;
-    const files = entries.filter(entry => validRelative(entry.name));
-    const manifest = files.find(entry => entry.name.endsWith('/manifest.json') || entry.name === 'manifest.json');
-    const uiFile = files.find(entry => /(^|\/)ui\/[^/]+\.json$/i.test(entry.name));
-    const prefix = manifest ? manifest.name.slice(0, -'manifest.json'.length) : uiFile ? uiFile.name.slice(0, uiFile.name.lastIndexOf('ui/')) : '';
+    const files = packEntries(entries, name);
+    if (!files.length)
+        throw Error('No supported UI or resource-pack files found');
     let total = 0;
     let count = 0;
-    let hasUi = false;
-    const textures = [];
+    const textures = [], documents = [];
     for (const entry of files) {
-        if (!entry.name.startsWith(prefix))
-            continue;
-        const relative = entry.name.slice(prefix.length);
-        if (!validRelative(relative) || !/^(ui|textures|font|fonts|texts)\//.test(relative) && relative !== 'manifest.json')
-            continue;
+        const relative = entry.path;
         if (entry.size > 32 * 1024 * 1024)
-            continue;
+            throw Error(`Pack file ${relative} exceeds 32 MiB`);
+        if (Number.isFinite(entry.size) && total + entry.size > 256 * 1024 * 1024)
+            throw Error('Pack exceeds the 256 MiB preview limit');
         const data = await entry.read();
         total += data.length;
         if (total > 256 * 1024 * 1024)
             throw Error('Pack exceeds the 256 MiB preview limit');
         write(`${pack}/${relative}`, data);
-        hasUi ||= relative.startsWith('ui/');
+        if (/^ui\/.*\.json$/i.test(relative))
+            documents.push(relative);
         if (/^textures\/.*\.(png|tga)$/i.test(relative))
             textures.push(relative.replace(/\.(png|tga)$/i, ''));
         if (++count % 50 === 0)
-            status(`Importing ${name}: ${count} files`);
+            status(`Importing ${name}: ${count}/${files.length} files`);
     }
-    if (!count)
-        throw Error('No supported resource-pack files found');
     roots.splice(1, 0, pack);
-    if (hasUi)
+    if (documents.length) {
         definitionRoots.unshift(pack);
+        uiFiles.set(pack, documents.sort());
+    }
     packNames.set(pack, name);
     try {
         load();
@@ -302,6 +311,8 @@ async function addPack(entries, name) {
         roots = roots.filter(root => root !== pack);
         definitionRoots = definitionRoots.filter(root => root !== pack);
         packNames.delete(pack);
+        uiFiles.delete(pack);
+        load();
         throw error;
     }
 }
@@ -326,6 +337,7 @@ async function openArchive(file) {
     const zip = zipReader(new Uint8Array(await file.arrayBuffer()));
     await addPack(zip.names.filter(name => !name.endsWith('/')).map(name => ({
         name,
+        size: zip.size(name),
         read: () => zip.read(name)
     })), file.name);
 }
@@ -366,7 +378,16 @@ function setEntries(choices, name) {
 
 function compileDocument(preferred = selected) {
     clearTimeout(compileTimer);
-    const raw = call('compile', 'string', ['string', 'string', 'string'], [sourceEditor.value, preferred || '', $('bindings').value]);
+    let raw;
+    try {
+        raw = call('compile', 'string', ['string', 'string', 'string', 'string'],
+            [sourceEditor.value, preferred || '', hostPayload($('bindings').value, $('desktop-defaults').checked), $('fragment-scope').value.trim()]);
+    } catch (error) {
+        compileError = error.message;
+        setCompileState(compileError, 'error');
+        updateDiagnostics();
+        return false;
+    }
     if (!raw) {
         compileError = call('error', 'string') || 'JSON UI compilation failed';
         setCompileState(compileError, 'error');
@@ -375,6 +396,7 @@ function compileDocument(preferred = selected) {
     }
     const result = JSON.parse(raw);
     selected = result.selected;
+    $('fragment-scope').value = result.namespace;
     setEntries(result.definitions, selected);
     compileError = '';
     runtimeError = '';
@@ -401,6 +423,7 @@ function setDocument(text, name, preferred = '') {
     $('document-name').title = name;
     sourceEditor.value = text;
     sourceDirty = false;
+    $('fragment-scope').value = preferred.includes('.') ? preferred.split('.')[0] : 'preview';
     compileDocument(preferred);
 }
 
@@ -414,6 +437,12 @@ function load() {
     $('packs').textContent = definitionRoots.length ? definitionRoots.map(root => packNames.get(root) || root).join(' · ') : 'No UI templates imported';
     $('control-count').textContent = definitions.length ? `${definitions.length} templates` : 'No templates imported';
     filter();
+    filterUiFiles();
+    $('namespaces').replaceChildren(...[...new Set(definitions.map(name => name.split('.')[0]))].map(name => {
+        const option = document.createElement('option');
+        option.value = name;
+        return option;
+    }));
     status(definitions.length ? `${definitions.length} templates loaded` : 'Standalone editor');
     if (sourceEditor.value.trim())
         compileDocument();
@@ -435,6 +464,38 @@ function filter() {
     }
     list.replaceChildren(fragment);
     list.value = previous || selected;
+    if (!list.value && list.options.length) list.selectedIndex = 0;
+    $('open-template').disabled = $('insert-template').disabled = !list.value;
+}
+
+function filterUiFiles() {
+    const query = $('file-search').value.trim().toLowerCase();
+    const list = $('ui-files');
+    const previous = list.value;
+    const fragment = document.createDocumentFragment();
+    let count = 0;
+    for (const root of definitionRoots) {
+        for (const path of uiFiles.get(root) || []) {
+            if (path.endsWith('/_ui_defs.json') || path.endsWith('/_global_variables.json')) continue;
+            const label = `${path} · ${packNames.get(root) || root}`;
+            if (!label.toLowerCase().includes(query)) continue;
+            const option = document.createElement('option');
+            option.value = `${root}/${path}`;
+            option.textContent = label;
+            fragment.append(option);
+            ++count;
+        }
+    }
+    list.replaceChildren(fragment);
+    list.value = previous;
+    if (!list.value && list.options.length) list.selectedIndex = 0;
+    $('open-ui-file').disabled = !list.value;
+    $('file-count').textContent = `${count} UI files`;
+}
+
+function openUiFile() {
+    const path = $('ui-files').value;
+    if (path && confirmReplace()) setDocument(readText(path), path.split('/').pop());
 }
 
 function openDefinition(name) {
@@ -450,7 +511,15 @@ function openDefinition(name) {
 function apply() {
     if (!selected || $('compile-state').dataset.state === 'error' || $('compile-state').dataset.state === 'pending')
         return compileDocument();
-    if (!call('bindings', 'number', ['string'], [$('bindings').value])) {
+    let payload;
+    try { payload = hostPayload($('bindings').value, $('desktop-defaults').checked); }
+    catch (error) {
+        compileError = error.message;
+        setCompileState(compileError, 'error');
+        updateDiagnostics();
+        return false;
+    }
+    if (!call('bindings', 'number', ['string'], [payload])) {
         compileError = call('error', 'string') || 'Invalid host data';
         setCompileState(compileError, 'error');
         updateDiagnostics();
@@ -470,7 +539,7 @@ async function image(path) {
         return pending.get(path);
     const promise = (async () => {
         const bytes = fs.readFile(path);
-        if (path.endsWith('.tga'))
+        if (/\.tga$/i.test(path))
             return decodeTga(bytes);
         return createImageBitmap(new Blob([bytes], { type: 'image/png' }));
     })();
@@ -515,7 +584,7 @@ async function missingTexture(ref) {
         return;
     const key = `remote:${ref}`;
     const candidates = /\.(png|tga)$/i.test(ref) ? [ref] : [`${ref}.png`, `${ref}.tga`];
-    const path = candidates.find(p => assetPaths.has(p));
+    const path = candidates.map(p => casePath(assetPaths, assetCase, p)).find(Boolean);
     if (!path) {
         remoteFailures.add(ref);
         return;
@@ -561,15 +630,16 @@ function fontAsset(names) {
 }
 
 async function requestFontPage(page) {
-    if (page > 255 || fontPages.has(page))
-        return;
+    if (page > 255) return;
+    if (fontPages.has(page)) return fontPages.get(page);
     const generation = fontGeneration;
     const task = (async () => {
         const suffix = page.toString(16).padStart(2, '0');
-        const paths = [`font/glyph_${suffix}.png`, `font/glyph_${suffix.toUpperCase()}.png`];
+        const paths = ['texts/en_US/font', 'font', 'fonts', 'textures/font'].flatMap(folder =>
+            [`${folder}/glyph_${suffix.toUpperCase()}.png`, `${folder}/glyph_${suffix}.png`]);
         let path = fontAsset(paths);
         if (!path && manifest) {
-            const remote = paths.find(name => assetPaths.has(name));
+            const remote = paths.map(name => casePath(assetPaths, assetCase, name)).find(Boolean);
             if (remote && await vanillaFile(remote))
                 path = fontAsset(paths);
         }
@@ -581,11 +651,17 @@ async function requestFontPage(page) {
             invalidate();
     })().catch(error => console.warn('Font page', page, error));
     fontPages.set(page, task);
+    return task;
 }
 
-async function loadFonts() {
+function loadFonts() {
+    fontRefreshQueue = fontRefreshQueue.catch(() => {}).then(refreshFonts);
+    return fontRefreshQueue;
+}
+
+async function refreshFonts() {
     const files = [
-        [0, 'Mojangles', /^(mojangles|minecraft)\.(ttf|otf|woff2)$/i],
+        [0, 'Mojangles', /^(mojangles|minecraft|default)[-_ ]?(regular)?\.(ttf|otf|woff2)$/i],
         [1, 'MinecraftTen', /^minecraft[-_ ]?ten[^/]*\.(ttf|otf|woff2)$/i],
         [2, 'MinecraftSeven', /^minecraft[-_ ]?seven[^/]*\.(ttf|otf|woff2)$/i],
         [3, 'MinecraftFive', /^minecraft[-_ ]?five[^/]*\.(ttf|otf|woff2)$/i]
@@ -593,7 +669,7 @@ async function loadFonts() {
     for (const [kind, family, pattern] of files) {
         let path;
         for (const root of roots) {
-            for (const folder of ['font', 'fonts', 'textures/font']) {
+            for (const folder of ['texts/en_US/font', 'font', 'fonts', 'textures/font']) {
                 const dir = `${root}/${folder}`;
                 if (!fs.analyzePath(dir).exists)
                     continue;
@@ -620,11 +696,12 @@ async function loadFonts() {
             console.warn(error);
         }
     }
-    const path = fontAsset(['font/default8.png', 'textures/font/default8.png', 'font/ascii.png', 'textures/font/ascii.png']);
+    const path = fontAsset(['texts/en_US/font/default8.png', 'font/default8.png', 'fonts/default8.png', 'textures/font/default8.png']);
     minecraftFonts.bedrock(path ? await image(path) : null);
     ++fontGeneration;
     fontPages.clear();
     minecraftFonts.pages.clear();
+    if (!minecraftFonts.base.size) await requestFontPage(0);
     invalidate();
 }
 
@@ -661,7 +738,7 @@ async function downloadFonts() {
         if (!minecraftFonts.ready)
             throw Error('No usable Minecraft font glyphs were found');
         invalidate();
-        assetStatus('Minecraft bitmap font ready · textures loaded as needed');
+        assetStatus(`${minecraftFonts.description} · textures loaded as needed`);
     })().catch(error => {
         fontFallbackTask = undefined;
         throw error;
@@ -681,16 +758,20 @@ function text(node) {
     const p = node.properties;
     const [x, y, w, h] = node.bounds;
     const font = fontKind(p.font_type);
-    const scale = (p.font_scale_factor ?? 1) * ({ small: .5, large: 2, extra_large: 4 }[p.font_size] || 1);
+    const factor = Number(p.font_scale_factor ?? 1);
+    const scale = (Number.isFinite(factor) ? Math.max(0, Math.min(factor, 64)) : 1) * ({ small: .5, large: 2, extra_large: 4 }[p.font_size] || 1);
+    if (scale <= 0) return;
     const lh = module.uiLineHeight(scale, font);
+    const padding = Number.isFinite(Number(p.line_padding)) ? Number(p.line_padding) : 0;
     const color = '#' + rgb(p.color).map(c => c.toString(16).padStart(2, '0')).join('');
     const lines = node.lines?.length ? node.lines : String(node.text || '').split('\n');
     const state = { color, bold: false, italic: false, obfuscated: false };
     let top = y;
+    const blockHeight = lh * lines.length + padding * Math.max(0, lines.length - 1);
     if (p.text_vertical_alignment === 'center')
-        top += (h - lh * lines.length) / 2;
+        top += (h - blockHeight) / 2;
     else if (p.text_vertical_alignment === 'bottom')
-        top += h - lh * lines.length;
+        top += h - blockHeight;
     for (const line of lines) {
         const layout = minecraftFonts.layout(ctx, line, scale, font, color, state);
         let left = x;
@@ -699,19 +780,21 @@ function text(node) {
         else if (p.text_alignment === 'right')
             left += w - layout.width;
         minecraftFonts.draw(ctx, layout, left, top, scale, font, p.shadow);
-        top += lh;
+        top += lh + padding;
     }
 }
 const tintSurface = document.createElement('canvas');
 const tintCtx = tintSurface.getContext('2d');
 
 function fitCanvas() {
-    const scale = Math.min(stage.clientWidth / surface.width, stage.clientHeight / surface.height);
-    if (!(scale > 0))
-        return;
+    // A resize triggers a new raster pass at the physical display size, never a second resample.
+    dirty = true;
+}
+
+function sizeCanvas(raster) {
     for (const target of [surface, canvas]) {
-        target.style.width = `${Math.floor(surface.width * scale)}px`;
-        target.style.height = `${Math.floor(surface.height * scale)}px`;
+        target.style.width = `${raster.cssWidth}px`;
+        target.style.height = `${raster.cssHeight}px`;
     }
 }
 
@@ -779,12 +862,15 @@ function placeholder(node, label) {
 }
 
 function paint(scene, width, height, guiScale) {
-    if (surface.width !== width || surface.height !== height) {
-        surface.width = width;
-        surface.height = height;
+    virtualWidth = width;
+    virtualHeight = height;
+    const raster = previewRaster(width, height, stage.clientWidth, stage.clientHeight, window.devicePixelRatio || 1);
+    if (surface.width !== raster.width || surface.height !== raster.height) {
+        surface.width = raster.width;
+        surface.height = raster.height;
     }
-    fitCanvas();
-    ctx.setTransform(guiScale, 0, 0, guiScale, 0, 0);
+    sizeCanvas(raster);
+    ctx.setTransform(guiScale * raster.width / width, 0, 0, guiScale * raster.height / height, 0, 0);
     ctx.globalAlpha = 1;
     ctx.fillStyle = '#23262d';
     ctx.fillRect(0, 0, width / guiScale, height / guiScale);
@@ -857,10 +943,11 @@ function paint(scene, width, height, guiScale) {
             ctx.restore();
         }
     }
-    present(width, height);
+    present(raster.width, raster.height);
     const count = `${scene.control_count ?? 0} controls · ${drawn} draws`;
     $('draw-count').textContent = placeholders ? `${count} · ${placeholders} guides` : count;
-    $('font-state').textContent = minecraftFonts.base.size ? 'Bedrock bitmap font' : minecraftFonts.fallback.size ? 'Minecraft bitmap fallback' : minecraftFonts.faces.has(0) ? 'Mojangles' : 'Font pending / fallback';
+    $('font-state').textContent = minecraftFonts.description;
+    $('font-state').title = minecraftFonts.description;
     const empty = $('empty');
     empty.hidden = drawn > 0 || placeholders > 0;
     if (!empty.hidden) {
@@ -876,6 +963,8 @@ function tick(now) {
     lastTime = now;
     if (!selected || busy)
         return;
+    const dpr = window.devicePixelRatio || 1;
+    if (dpr !== lastDpr) { lastDpr = dpr; dirty = true; }
     if (!dirty && (!playing || !frame?.animating))
         return;
     dirty = false;
@@ -914,8 +1003,8 @@ function inputResult(raw) {
 function point(event) {
     const rect = surface.getBoundingClientRect();
     const scale = Number($('scale').value) || 1;
-    return [(event.clientX - rect.left) * surface.width / Math.max(1, rect.width) / scale,
-        (event.clientY - rect.top) * surface.height / Math.max(1, rect.height) / scale];
+    return [(event.clientX - rect.left) * virtualWidth / Math.max(1, rect.width) / scale,
+        (event.clientY - rect.top) * virtualHeight / Math.max(1, rect.height) / scale];
 }
 const editor = $('text-input');
 let composing = false;
@@ -1047,6 +1136,7 @@ $('asset-retry').onclick = () => {
     remoteFailures.clear();
     invalidate();
     void prepareAssets();
+    void downloadVanilla().catch(error => { packDiagnostics.push(error.message); updateDiagnostics(); });
 };
 $('font-files').onchange = event => run(async () => {
     for (const file of event.target.files) {
@@ -1066,7 +1156,7 @@ $('font-files').onchange = event => run(async () => {
         }
     }
     await loadFonts();
-    assetStatus(minecraftFonts.ready ? 'Minecraft font ready · local font assets loaded' : 'No usable font found');
+    assetStatus(minecraftFonts.description);
     event.target.value = '';
 });
 $('texture-files').onchange = event => run(async () => {
@@ -1128,19 +1218,30 @@ $('save').onclick = () => {
     sourceDirty = false;
 };
 $('search').oninput = filter;
-$('controls').onchange = event => {
+$('controls').onchange = () => {
+    $('open-template').disabled = $('insert-template').disabled = !$('controls').value;
+};
+$('open-template').onclick = () => {
     if (!busy && confirmReplace()) {
-        try {
-            openDefinition(event.target.value);
-        } catch (error) {
+        try { openDefinition($('controls').value); }
+        catch (error) {
             compileError = error.message;
             setCompileState(error.message, 'error');
             updateDiagnostics();
         }
-    } else {
-        event.target.value = selected;
     }
 };
+$('controls').ondblclick = () => $('open-template').click();
+$('insert-template').onclick = () => {
+    const name = $('controls').value;
+    if (name) sourceEditor.insert(JSON.stringify(`control@${name}`) + ': {}');
+};
+$('file-search').oninput = filterUiFiles;
+$('ui-files').onchange = () => $('open-ui-file').disabled = !$('ui-files').value;
+$('open-ui-file').onclick = openUiFile;
+$('ui-files').ondblclick = openUiFile;
+$('fragment-scope').onchange = () => { if (!busy) compileDocument(''); };
+$('desktop-defaults').onchange = () => { if (!busy) apply(); };
 $('entry').onchange = event => compileDocument(event.target.value);
 $('compile').onclick = () => { if (!busy) compileDocument(); };
 $('live').onchange = scheduleCompile;
@@ -1184,6 +1285,7 @@ for (const button of document.querySelectorAll('[data-panel]')) {
         button.onclick = () => $('workspace').dataset.panel = button.dataset.panel;
 }
 new ResizeObserver(fitCanvas).observe(stage);
+window.addEventListener('resize', fitCanvas);
 canvas.addEventListener('webglcontextlost', event => {
     event.preventDefault();
     conduitAvailable = false;
@@ -1197,6 +1299,25 @@ try {
     load();
     setDocument(JSON.stringify(starter, null, 4), 'untitled.json', 'preview.main');
     void prepareAssets();
+    const initialTemplates = async () => {
+        if (localUiArchive) {
+            try {
+                const response = await fetch('./vanilla-ui.zip');
+                if (!response.ok) throw Error(`Local UI archive: ${response.status}`);
+                await openArchive(new File([await response.blob()], 'vanilla-ui.zip'));
+                return;
+            } catch (error) {
+                packDiagnostics.push(error.message);
+                updateDiagnostics();
+            }
+        }
+        await downloadVanilla();
+    };
+    void initialTemplates().catch(error => {
+        packDiagnostics.push(`Vanilla UI unavailable: ${error.message}. Import a UI ZIP to work offline.`);
+        updateDiagnostics();
+        status('Standalone editor · import UI ZIP or retry vanilla');
+    });
 } catch (error) {
     status('Could not initialize the editor');
     compileError = error.message;
@@ -1219,6 +1340,7 @@ void createMonacoEditor({
     },
     textures: () => textureNames,
     definitions: () => definitions,
+    scope: () => $('fragment-scope').value,
     bindings: () => $('bindings').value
 }).then(next => {
     sourceEditor = next;

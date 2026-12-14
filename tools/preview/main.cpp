@@ -1,4 +1,5 @@
 #include "Presenter.hpp"
+#include "Document.hpp"
 #include <jsonui/detail/UiReference.hpp>
 #include <jsonui/jsonui.hpp>
 #include <jsonui/sprite.hpp>
@@ -261,50 +262,21 @@ EXPORT const char* jsonui_preview_definition(const char* name) {
     }
 }
 
-EXPORT const char* jsonui_preview_compile(const char* source, const char* preferred, const char* bindings) {
+EXPORT const char* jsonui_preview_compile(const char* source, const char* preferred, const char* bindings,
+                                           const char* scope) {
     try {
-        auto doc = parse_object(source);
         auto data = parse_object(bindings);
         validate_host(data);
-        if (!doc.Has("namespace") && (doc.Has("type") || doc.Has("controls"))) {
-            auto wrapped = value::MakeObject();
-            wrapped.Set("namespace", value("preview"));
-            wrapped.Set("main", std::move(doc));
-            doc = std::move(wrapped);
-        }
-        const auto* space = doc.Find("namespace");
-        if (!space || !space->IsString() || space->StringOrEmpty().empty() ||
-            space->StringOrEmpty().contains('.'))
-            throw std::invalid_argument("Add a nonempty namespace, or paste a single control object");
-        auto choices = value::MakeArray();
-        std::string selected, first_screen;
-        for (const auto& [key, def] : doc.ObjectOrEmpty()) {
-            if (key == "namespace" || !def.IsObject())
-                continue;
-            const auto name = engine::reference::SplitName(key);
-            if (name.empty() || name.contains('/') || name.starts_with('$'))
-                continue;
-            const auto* type = def.Find("type");
-            const auto* anim = def.Find("anim_type");
-            if (anim && !type)
-                continue;
-            const auto full = space->StringOrEmpty() + "." + name;
-            choices.Push(value(full));
-            if (selected.empty())
-                selected = full;
-            if (type && type->StringOr("") == "screen" && first_screen.empty())
-                first_screen = full;
-        }
-        if (selected.empty())
-            throw std::invalid_argument("No controls found in the document");
-        if (!first_screen.empty())
-            selected = first_screen;
-        for (const auto& choice : choices.ArrayOrEmpty())
-            if (preferred && choice.StringOrEmpty() == preferred)
-                selected = choice.StringOrEmpty();
-        activate(ui.create_document(std::move(doc), selected), std::move(data));
+        auto selection = preview::prepare_document(ui, source ? source : "", scope ? scope : "preview",
+                                                  preferred ? preferred : "");
+        auto next = ui.create_document(std::move(selection.document), selection.selected);
+        activate(std::move(next), std::move(data));
         auto result = value::MakeObject();
-        result.Set("selected", value(selected));
+        auto choices = value::MakeArray();
+        for (const auto& choice : selection.entries)
+            choices.Push(value(choice));
+        result.Set("selected", value(selection.selected));
+        result.Set("namespace", value(selection.name_space));
         result.Set("definitions", std::move(choices));
         return answer(std::move(result));
     } catch (const std::exception& e) {

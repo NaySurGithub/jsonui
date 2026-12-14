@@ -10,6 +10,13 @@ namespace jsonui {
 namespace fs = std::filesystem;
 
 namespace {
+std::string fold_ascii(std::string text) {
+    for (auto& c : text)
+        if (c >= 'A' && c <= 'Z')
+            c = static_cast<char>(c + ('a' - 'A'));
+    return text;
+}
+
 std::optional<fs::path> safe_file(const fs::path& root, const fs::path& relative) {
     if (relative.empty() || relative.is_absolute() || relative.has_root_name())
         return {};
@@ -20,7 +27,36 @@ std::optional<fs::path> safe_file(const fs::path& root, const fs::path& relative
     const auto base = fs::weakly_canonical(root, error);
     if (error)
         return {};
-    const auto path = fs::weakly_canonical(root / relative, error);
+    auto candidate = root / relative;
+    if (!fs::is_regular_file(candidate, error)) {
+        // Some vanilla references use Windows-style case-insensitive file names.
+        // Do not pick arbitrarily if two files differ only by case.
+        candidate = base;
+        for (const auto& piece : relative) {
+            const auto exact = candidate / piece;
+            error.clear();
+            if (fs::exists(exact, error)) {
+                candidate = exact;
+                continue;
+            }
+            error.clear();
+            std::optional<fs::path> match;
+            const auto folded = fold_ascii(piece.string());
+            for (fs::directory_iterator it(candidate, fs::directory_options::skip_permission_denied, error), end;
+                 !error && it != end; it.increment(error)) {
+                if (fold_ascii(it->path().filename().string()) != folded)
+                    continue;
+                if (match)
+                    return {};
+                match = it->path();
+            }
+            if (error || !match)
+                return {};
+            candidate = *match;
+        }
+    }
+    error.clear();
+    const auto path = fs::weakly_canonical(candidate, error);
     if (error || !fs::is_regular_file(path, error))
         return {};
     const auto within = path.lexically_relative(base);
@@ -43,7 +79,7 @@ std::pair<int, int> image_size(const fs::path& path) {
         if (w && h && w <= 16384 && h <= 16384)
             return {int(w), int(h)};
     }
-    if (in.gcount() >= 18 && path.extension() == ".tga") {
+    if (in.gcount() >= 18 && fold_ascii(path.extension().string()) == ".tga") {
         const int w = bytes[12] | bytes[13] << 8, h = bytes[14] | bytes[15] << 8;
         if (w && h && w <= 16384 && h <= 16384)
             return {w, h};

@@ -1,4 +1,5 @@
 import { schema, snippets, completionContext, matching } from './language.js';
+import { documentDefinitions } from './preview-data.js';
 
 let library;
 
@@ -27,16 +28,8 @@ function references(source) {
     return [...source.matchAll(/[#$][a-zA-Z_][a-zA-Z0-9_.-]*/g)].map(match => match[0]);
 }
 
-function documentDefinitions(source) {
-    const namespace = /"namespace"\s*:\s*"([^"\\]+)"/.exec(source)?.[1];
-    if (!namespace)
-        return [];
-    return [...source.matchAll(/"([^"\\]+)"\s*:\s*\{\s*(?:"type"|"\$[^"\\]+")/g)]
-        .map(match => `${namespace}.${match[1].split('@')[0]}`);
-}
-
 export async function createMonacoEditor(options) {
-    const { element, value, cursor, onChange, onRun, textures, definitions, bindings } = options;
+    const { element, value, cursor, onChange, onRun, textures, definitions, bindings, scope } = options;
     const monaco = await loadMonaco();
     const uri = monaco.Uri.parse('inmemory://jsonui/preview.jsonc');
     monaco.languages.json.jsonDefaults.setDiagnosticsOptions({
@@ -59,7 +52,7 @@ export async function createMonacoEditor(options) {
             let values;
             switch (context.kind) {
                 case 'texture': values = textures(); break;
-                case 'template': values = [...documentDefinitions(current.getValue()), ...definitions()]; break;
+                case 'template': values = [...documentDefinitions(current.getValue(), scope?.() || 'preview'), ...definitions()]; break;
                 case 'binding': values = [...references(current.getValue()), ...references(bindings())]; break;
                 case 'snippet':
                     return { suggestions: snippets.map(([label, detail, insertText]) => ({
@@ -88,8 +81,15 @@ export async function createMonacoEditor(options) {
             automaticLayout: true,
             tabSize: 4,
             insertSpaces: true,
-            fontSize: 13,
-            lineHeight: 21,
+            fontFamily: 'Consolas, Cascadia Mono, SFMono-Regular, Liberation Mono, monospace',
+            fontSize: 14,
+            fontWeight: '400',
+            fontLigatures: false,
+            letterSpacing: 0,
+            lineHeight: 22,
+            padding: { top: 10, bottom: 10 },
+            lineNumbersMinChars: 3,
+            lineDecorationsWidth: 8,
             minimap: { enabled: false },
             scrollBeyondLastLine: false,
             wordWrap: 'off',
@@ -97,8 +97,13 @@ export async function createMonacoEditor(options) {
             quickSuggestions: { other: true, comments: false, strings: true },
             suggestOnTriggerCharacters: true,
             folding: true,
-            bracketPairColorization: { enabled: true },
-            guides: { indentation: true, bracketPairs: true },
+            bracketPairColorization: { enabled: false },
+            guides: { indentation: false, highlightActiveIndentation: false, bracketPairs: false, bracketPairsHorizontal: false, highlightActiveBracketPair: false },
+            matchBrackets: 'never',
+            renderLineHighlight: 'none',
+            overviewRulerBorder: false,
+            hideCursorInOverviewRuler: true,
+            stickyScroll: { enabled: false },
             accessibilitySupport: 'auto',
             ariaLabel: 'JSON UI source'
         });
@@ -112,6 +117,10 @@ export async function createMonacoEditor(options) {
         if (child !== mount)
             child.remove();
     }
+    // Remeasure after CSS and fonts settle, including browser zoom and monitor DPR changes.
+    const relayout = () => { monaco.editor.remeasureFonts(); editor.layout(); };
+    document.fonts?.ready.then(relayout);
+    window.addEventListener('resize', relayout);
     let replacing = false;
     editor.onDidChangeModelContent(() => {
         if (!replacing)
@@ -137,6 +146,7 @@ export async function createMonacoEditor(options) {
         },
         focus() { editor.focus(); },
         dispose() {
+            window.removeEventListener('resize', relayout);
             provider.dispose();
             editor.dispose();
             model.dispose();

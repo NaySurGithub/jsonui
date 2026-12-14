@@ -1,4 +1,22 @@
-const cp437 = 'ÇüéâäàåçêëèïîìÄÅÉæÆôöòûùÿÖÜø£Ø×ƒáíóúñÑªº¿®¬½¼¡«»░▒▓│┤╡╢╖╕╣║╗╝╜╛┐└┴┬├─┼╞╟╚╔╩╦╠═╬╧╨╤╥╙╘╒╓╫╪┘┌█▄▌▐▀αβΓπΣσμτΦΘΩδ∞∅∈∩≡±≥≤⌠⌡÷≈°∙·√ⁿ²■\0';
+// Bedrock default8 sheet order (not a CP437 or Unicode-linear atlas).
+const default8Rows = [
+    "\u00c0\u00c1\u00c2\u00c8\u00ca\u00cb\u00cd\u00d3\u00d4\u00d5\u00da\u00df\u00e3\u00f5\u011f\u0130",
+    "\u0131\u0152\u0153\u015e\u015f\u0174\u0175\u017e\u0207\u00a7\u00a9\u2122\u00ae\u2013\u2018\u2019",
+    " !\"#$%&'()*+,-./",
+    "0123456789:;<=>?",
+    "@ABCDEFGHIJKLMNO",
+    "PQRSTUVWXYZ[\\]^_",
+    "`abcdefghijklmno",
+    "pqrstuvwxyz{|}~\u201c",
+    "\u00c7\u00fc\u00e9\u00e2\u00e4\u00e0\u00e5\u00e7\u00ea\u00eb\u00e8\u00ef\u00ee\u00ec\u00c4\u00c5",
+    "\u00c9\u00e6\u00c6\u00f4\u00f6\u00f2\u00fb\u00f9\u00ff\u00d6\u00dc\u00a2\u00a3\u00a5\u20a7\u0192",
+    "\u00e1\u00ed\u00f3\u00fa\u00f1\u00d1\u00aa\u00ba\u00bf\u201d\u00ac\u00bd\u00bc\u00a1\u00ab\u00bb",
+    "\u2591\u2592\u2593\u2502\u2524\u2561\u2562\u2556\u2555\u2563\u2551\u2557\u255d\u255c\u255b\u2510",
+    "\u2514\u2534\u252c\u251c\u2500\u253c\u255e\u255f\u255a\u2554\u2569\u2566\u2560\u2550\u256c\u2567",
+    "\u2568\u2564\u2565\u2559\u2558\u2552\u2553\u256b\u256a\u2518\u250c\u2588\u2584\u258c\u2590\u2580",
+    "\u03b1\u03b2\u0393\u03c0\u03a3\u03c3\u03bc\u03c4\u03a6\u0398\u03a9\u03b4\u221e\u2205\u2208\u2229",
+    "\u2261\u00b1\u2265\u2264\u2320\u2321\u00f7\u2248\u00b0\u2219\u00b7\u221a\u207f\u00b2\u25a0\u2014",
+];
 
 const colors = {
     0: '#000000', 1: '#0000aa', 2: '#00aa00', 3: '#00aaaa',
@@ -16,9 +34,7 @@ export function fontKind(value) {
 }
 
 export function bedrockRows() {
-    const chars = Array.from({ length: 128 }, (_, i) => String.fromCodePoint(i));
-    chars.push(...cp437);
-    return Array.from({ length: 16 }, (_, row) => chars.slice(row * 16, row * 16 + 16).join(''));
+    return default8Rows.slice();
 }
 
 export function inkBounds(data, width, x, y, w, h) {
@@ -58,11 +74,12 @@ export function atlasGlyphs(image, data, rows, height = 8, ascent = 7, mode = 'b
             const trim = mode === 'page' ? bounds.first : 0;
             const width = bounds.last - trim + 1;
             const colored = mode === 'page' && char.codePointAt(0) >= 0xe000 && char.codePointAt(0) <= 0xf8ff;
-            const factor = colored ? 1 : unit;
+            const factor = colored ? 1 : mode === 'bedrock' || mode === 'page' ? 8 / w : unit;
             const glyph = {
                 image, x: x + trim, y, w: width, h,
                 width: width * factor, height: h * factor,
-                advance: Math.round(width * factor) + 1,
+                advance: (mode === 'bitmap' ? Math.round(width * factor) : width * factor) + 1,
+                left: mode === 'page' ? factor : 0,
                 top: colored ? (8 - h) / 2 : 7 - ascent,
                 colored
             };
@@ -127,7 +144,7 @@ export class MinecraftFonts {
 
     bedrock(image) {
         this.base = image ? atlasGlyphs(image, this.pixels(image), bedrockRows(),
-            image.height / image.width * 8, 7) : new Map();
+            image.height / image.width * 8, 7, 'bedrock') : new Map();
     }
 
     provider(image, provider) {
@@ -154,15 +171,31 @@ export class MinecraftFonts {
             return { advance: 4 };
         if (char === '\u200c' || char === '\u200d')
             return { advance: 0 };
+        // Use default8 for its actual characters before requesting Unicode pages.
+        const base = this.base.get(char);
+        if (base)
+            return base;
         const code = char.codePointAt(0);
         const page = code >> 8;
-        if (code >= 128 && !this.pages.has(page))
+        if (page <= 255 && !this.pages.has(page))
             this.requestPage(page);
-        return this.pages.get(page)?.get(char) || this.base.get(char) || this.fallback.get(char);
+        return this.pages.get(page)?.get(char) || this.fallback.get(char);
+    }
+
+    get bedrockReady() {
+        return this.base.size > 0 || (this.pages.get(0)?.size || 0) > 0 || this.faces.has(0);
     }
 
     get ready() {
-        return this.base.size > 0 || this.fallback.size > 0 || this.faces.has(0);
+        return this.bedrockReady || this.fallback.size > 0;
+    }
+
+    get description() {
+        if (this.base.size) return 'Bedrock default8 bitmap';
+        if (this.pages.get(0)?.size) return 'Bedrock Unicode bitmap';
+        if (this.faces.has(0)) return 'Bedrock Mojangles font';
+        if (this.fallback.size) return 'Java Edition bitmap fallback';
+        return 'System fallback · Minecraft assets unavailable';
     }
 
     family(kind) {
@@ -176,17 +209,29 @@ export class MinecraftFonts {
     }
 
     layout(context, text, scale, kind, color, state) {
-        const items = styledCharacters(text, color, state);
-        let width = 0;
-        for (const item of items) {
-            const useTheme = kind !== 0 && this.faces.has(kind);
-            item.glyph = useTheme ? null : this.glyph(item.char);
+        const characters = styledCharacters(text, color, state);
+        const items = [];
+        for (const item of characters) {
+            const useVector = this.faces.has(kind) && (kind !== 0 || !this.base.size && !this.pages.get(0)?.size);
+            item.glyph = useVector ? null : this.glyph(item.char);
             if (item.glyph) {
                 item.advance = (item.glyph.advance + (item.bold && item.glyph.image ? 1 : 0)) * scale;
-            } else if (!useTheme && this.ready && !this.family(kind)) {
+            } else if (!useVector && this.ready && !this.family(kind)) {
                 item.glyph = this.glyph('?');
-                item.advance = (item.glyph?.advance || 6) * scale;
+                item.advance = ((item.glyph?.advance || 6) + (item.bold && item.glyph?.image ? 1 : 0)) * scale;
+            }
+            // Vector fonts and emergency fallback use complete style runs for kerning and shaping.
+            const previous = items.at(-1);
+            if (!item.glyph && previous && !previous.glyph && item.color === previous.color &&
+                item.bold === previous.bold && item.italic === previous.italic && !item.obfuscated && !previous.obfuscated) {
+                previous.char += item.char;
             } else {
+                items.push(item);
+            }
+        }
+        let width = 0;
+        for (const item of items) {
+            if (!item.glyph) {
                 context.font = this.fontString(kind, scale, item);
                 item.advance = context.measureText(item.char).width;
             }
@@ -221,6 +266,10 @@ export class MinecraftFonts {
     }
 
     draw(context, layout, x, y, scale, kind, shadow) {
+        const transform = context.getTransform();
+        const rasterX = Math.abs(transform.a) || 1, rasterY = Math.abs(transform.d) || 1;
+        const snapX = n => Math.round(n * rasterX + transform.e) / rasterX - transform.e / rasterX;
+        const snapY = n => Math.round(n * rasterY + transform.f) / rasterY - transform.f / rasterY;
         context.imageSmoothingEnabled = false;
         context.textBaseline = 'top';
         for (const item of layout.items) {
@@ -234,14 +283,17 @@ export class MinecraftFonts {
                 if (glyph?.image) {
                     const source = this.tinted(glyph, color);
                     context.save();
-                    context.translate(x + dx, y + dy + glyph.top * scale);
+                    const left = x + dx + (glyph.left || 0) * scale;
+                    const top = y + dy + glyph.top * scale;
+                    const snappedLeft = snapX(left), snappedTop = snapY(top);
+                    context.translate(snappedLeft, snappedTop);
                     if (item.italic)
                         context.transform(1, 0, -.25, 1, glyph.height * scale * .25, 0);
-                    const width = glyph.width * scale;
-                    const height = glyph.height * scale;
+                    const width = Math.max(1 / rasterX, snapX(left + glyph.width * scale) - snappedLeft);
+                    const height = Math.max(1 / rasterY, snapY(top + glyph.height * scale) - snappedTop);
                     context.drawImage(source.image, source.x, source.y, glyph.w, glyph.h, 0, 0, width, height);
                     if (item.bold)
-                        context.drawImage(source.image, source.x, source.y, glyph.w, glyph.h, scale, 0, width, height);
+                        context.drawImage(source.image, source.x, source.y, glyph.w, glyph.h, Math.max(1 / rasterX, snapX(left + scale) - snappedLeft), 0, width, height);
                     context.restore();
                 } else if (!glyph) {
                     context.font = this.fontString(kind, scale, item);
