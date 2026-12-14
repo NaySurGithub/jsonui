@@ -107,14 +107,14 @@ value parse_object(const char* source) {
 }
 
 void validate_host(const value& bag) {
-    for (const auto& [name, data] : bag.object) {
+    for (const auto& [name, data] : bag.ObjectOrEmpty()) {
         if (name.empty())
             throw std::invalid_argument("Host data names cannot be empty");
         if (name.starts_with('#') || name.starts_with('$'))
             continue;
-        if (!data.IsArray() || data.array.size() > 16384)
+        if (!data.IsArray() || data.ArrayOrEmpty().size() > 16384)
             throw std::invalid_argument("Collection '" + name + "' must be an array of objects");
-        for (const auto& row : data.array)
+        for (const auto& row : data.ArrayOrEmpty())
             if (!row.IsObject())
                 throw std::invalid_argument("Collection '" + name + "' contains a non-object row");
     }
@@ -122,7 +122,7 @@ void validate_host(const value& bag) {
 
 void apply_host(screen& target, const value& next, const value& previous = value::MakeObject()) {
     validate_host(next);
-    for (const auto& [name, data] : previous.object) {
+    for (const auto& [name, data] : previous.ObjectOrEmpty()) {
         if (next.Has(name))
             continue;
         if (name.starts_with('#'))
@@ -132,17 +132,17 @@ void apply_host(screen& target, const value& next, const value& previous = value
         else
             target.set_collection(name, {});
     }
-    for (const auto& [name, data] : next.object) {
+    for (const auto& [name, data] : next.ObjectOrEmpty()) {
         if (name.starts_with('#'))
             target.set(name, data);
         else if (name.starts_with('$'))
             target.set_variable(name, data);
         else {
             std::vector<bindings> rows;
-            rows.reserve(data.array.size());
-            for (const auto& row : data.array) {
+            rows.reserve(data.ArrayOrEmpty().size());
+            for (const auto& row : data.ArrayOrEmpty()) {
                 bindings properties;
-                for (const auto& [key, item] : row.object)
+                for (const auto& [key, item] : row.ObjectOrEmpty())
                     properties.emplace(key, item);
                 rows.push_back(std::move(properties));
             }
@@ -195,10 +195,10 @@ EXPORT const char* jsonui_preview_load(const char* paths) {
             if (!list.IsArray())
                 throw std::invalid_argument("Expected a list of resource directories");
             std::vector<std::filesystem::path> result;
-            for (const auto& v : list.array) {
+            for (const auto& v : list.ArrayOrEmpty()) {
                 if (!v.IsString())
                     throw std::invalid_argument("Resource directories must be strings");
-                result.emplace_back(v.string);
+                result.emplace_back(v.StringOrEmpty());
             }
             return result;
         };
@@ -273,11 +273,12 @@ EXPORT const char* jsonui_preview_compile(const char* source, const char* prefer
             doc = std::move(wrapped);
         }
         const auto* space = doc.Find("namespace");
-        if (!space || !space->IsString() || space->string.empty() || space->string.contains('.'))
+        if (!space || !space->IsString() || space->StringOrEmpty().empty() ||
+            space->StringOrEmpty().contains('.'))
             throw std::invalid_argument("Add a nonempty namespace, or paste a single control object");
         auto choices = value::MakeArray();
         std::string selected, first_screen;
-        for (const auto& [key, def] : doc.object) {
+        for (const auto& [key, def] : doc.ObjectOrEmpty()) {
             if (key == "namespace" || !def.IsObject())
                 continue;
             const auto name = engine::reference::SplitName(key);
@@ -287,7 +288,7 @@ EXPORT const char* jsonui_preview_compile(const char* source, const char* prefer
             const auto* anim = def.Find("anim_type");
             if (anim && !type)
                 continue;
-            const auto full = space->string + "." + name;
+            const auto full = space->StringOrEmpty() + "." + name;
             choices.Push(value(full));
             if (selected.empty())
                 selected = full;
@@ -298,9 +299,9 @@ EXPORT const char* jsonui_preview_compile(const char* source, const char* prefer
             throw std::invalid_argument("No controls found in the document");
         if (!first_screen.empty())
             selected = first_screen;
-        for (const auto& choice : choices.array)
-            if (preferred && choice.string == preferred)
-                selected = choice.string;
+        for (const auto& choice : choices.ArrayOrEmpty())
+            if (preferred && choice.StringOrEmpty() == preferred)
+                selected = choice.StringOrEmpty();
         activate(ui.create_document(std::move(doc), selected), std::move(data));
         auto result = value::MakeObject();
         result.Set("selected", value(selected));
@@ -372,7 +373,7 @@ EXPORT const char* jsonui_preview_frame(float width, float height, double dt) {
             if (draw.kind == command_kind::image) {
                 if (const auto* ref = c.properties.Find("texture"); ref && ref->IsString()) {
                     node.Set("texture", *ref);
-                    if (auto tex = resources ? resources->texture(ref->string) : std::nullopt) {
+                    if (auto tex = resources ? resources->texture(ref->StringOrEmpty()) : std::nullopt) {
                         node.Set("file", value(tex->path.generic_string()));
                         auto quads = value::MakeArray();
                         for (const auto& quad : sprite_geometry(c, *tex)) {

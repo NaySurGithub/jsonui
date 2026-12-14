@@ -65,20 +65,20 @@ Value convert(glz::generic& in) {
     if (in.is_string())
         return Value(std::move(in.get<std::string>()));
     if (in.is_array()) {
-        auto value = Value::MakeArray();
+        Value::Array array;
         auto& items = in.get_array();
-        value.array.reserve(items.size());
+        array.reserve(items.size());
         for (auto& child : items)
-            value.array.push_back(convert(child));
-        return value;
+            array.push_back(convert(child));
+        return Value(std::move(array));
     }
     if (in.is_object()) {
-        auto value = Value::MakeObject();
+        Value::Object object;
         auto& items = in.get_object();
-        value.object.reserve(items.size());
+        object.reserve(items.size());
         for (auto& [key, child] : items)
-            value.object.emplace_back(key, convert(child));
-        return value;
+            object.emplace_back(key, convert(child));
+        return Value(std::move(object));
     }
     return {};
 }

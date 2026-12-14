@@ -157,7 +157,7 @@ void ApplyWidgetVisuals(LNode& node) {
             for (auto& child : parent.kids) {
                 if (child->id == target && child->type == "label") {
                     if (const auto* field = node.bag.Find("#property_field"); field && field->IsString()) {
-                        child->text = field->string;
+                        child->text = field->StringOrEmpty();
                         child->bag.Set("#text", *field);
                     }
                 } else {

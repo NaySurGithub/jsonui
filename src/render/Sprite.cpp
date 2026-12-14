@@ -5,9 +5,9 @@
 namespace jsonui {
 namespace {
 float number(const value* v, float fallback) {
-    if (!v || !v->IsNumber() || !std::isfinite(v->number))
+    if (!v || !v->IsNumber() || !std::isfinite(v->NumberOr()))
         return fallback;
-    return static_cast<float>(v->number);
+    return static_cast<float>(v->NumberOr());
 }
 
 bool boolean(const control& node, const char* name, bool fallback) {
@@ -16,9 +16,9 @@ bool boolean(const control& node, const char* name, bool fallback) {
 }
 
 std::array<float, 2> pair(const value* v, std::array<float, 2> fallback) {
-    if (!v || !v->IsArray() || v->array.size() < 2)
+    if (!v || !v->IsArray() || v->ArrayOrEmpty().size() < 2)
         return fallback;
-    return {number(&v->array[0], fallback[0]), number(&v->array[1], fallback[1])};
+    return {number(&v->ArrayOrEmpty()[0], fallback[0]), number(&v->ArrayOrEmpty()[1], fallback[1])};
 }
 
 void append(std::vector<sprite_quad>& out, rect dst, rect src, rect clip) {
@@ -70,7 +70,9 @@ std::vector<sprite_quad> sprite_geometry(const control& node, const texture_asse
         nine = true;
     }
     const auto* tile = node.properties.Find("tiled");
-    const auto tile_mode = tile && tile->IsString() ? tile->string : tile && tile->BoolOr(false) ? "xy" : "";
+    const auto tile_mode = tile && tile->IsString()      ? tile->StringOrEmpty()
+                           : tile && tile->BoolOr(false) ? "xy"
+                                                         : "";
     if (!nine && tile_mode.empty() && boolean(node, "keep_ratio", true)) {
         const float sx = dst.width / src.width, sy = dst.height / src.height;
         if (boolean(node, "fill", false)) {

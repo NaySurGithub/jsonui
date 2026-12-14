@@ -15,7 +15,7 @@ std::string string_property(const value& props, std::string_view name) {
 
 bool flag(const value& props, std::string_view name) {
     const auto* entry = props.Find(name);
-    return entry && ((entry->IsBool() && entry->boolean) || (entry->IsNumber() && entry->number != 0));
+    return entry && ((entry->IsBool() && entry->BoolOr()) || (entry->IsNumber() && entry->NumberOr() != 0));
 }
 
 bool continuation(unsigned char byte) {
@@ -180,9 +180,9 @@ std::vector<binding_write> widget_state::apply(const frame& scene, const input_e
             const auto group = string_property(node->properties, "toggle_name");
             if (!group.empty() && flag(node->properties, "radio_toggle_group")) {
                 const auto* selected = node->property_bag.Find("#toggle_index");
-                if (selected && selected->IsNumber() && std::isfinite(selected->number) &&
-                    selected->number >= 0 && selected->number < 1000000)
-                    radio_selection[group] = static_cast<int>(selected->number);
+                if (selected && selected->IsNumber() && std::isfinite(selected->NumberOr()) &&
+                    selected->NumberOr() >= 0 && selected->NumberOr() < 1000000)
+                    radio_selection[group] = static_cast<int>(selected->NumberOr());
                 publish("#toggle_state", value(true));
             } else {
                 publish("#toggle_state", value(!checked));
@@ -193,11 +193,11 @@ std::vector<binding_write> widget_state::apply(const frame& scene, const input_e
         if (!node || !node->enabled)
             break;
         if (event.property == "#scroll_offset" && node->type == "scroll_view" && event.data.IsNumber() &&
-            std::isfinite(event.data.number)) {
+            std::isfinite(event.data.NumberOr())) {
             scroll_offsets[node->path] =
-                static_cast<float>(std::clamp(event.data.number, 0., double(node->scroll_range)));
+                static_cast<float>(std::clamp(event.data.NumberOr(), 0., double(node->scroll_range)));
         } else if (event.property == "#slider_value" && node->type == "slider" && event.data.IsNumber() &&
-                   std::isfinite(event.data.number)) {
+                   std::isfinite(event.data.NumberOr())) {
             publish(event.property, event.data);
         }
         break;
@@ -223,8 +223,8 @@ std::vector<binding_write> widget_state::apply(const frame& scene, const input_e
                 text += addition;
             }
             const auto* limit = node->properties.Find("max_length");
-            const auto max = limit && limit->IsNumber() && std::isfinite(limit->number)
-                                 ? std::clamp(limit->number, 0., 65536.)
+            const auto max = limit && limit->IsNumber() && std::isfinite(limit->NumberOr())
+                                 ? std::clamp(limit->NumberOr(), 0., 65536.)
                                  : 65536.;
             limit_codepoints(text, static_cast<std::size_t>(max));
             publish("#property_field", value(std::move(text)));

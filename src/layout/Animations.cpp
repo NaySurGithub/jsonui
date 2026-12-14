@@ -96,12 +96,12 @@ double Ease(std::string name, double t) {
 json::Value LerpJson(const json::Value& a, const json::Value& b, double t) {
     if (a.IsArray() && b.IsArray()) {
         json::Value out = json::Value::MakeArray();
-        for (size_t i = 0; i < std::min(a.array.size(), b.array.size()); i++)
-            out.Push(LerpJson(a.array[i], b.array[i], t));
+        for (size_t i = 0; i < std::min(a.ArrayOrEmpty().size(), b.ArrayOrEmpty().size()); i++)
+            out.Push(LerpJson(a.ArrayOrEmpty()[i], b.ArrayOrEmpty()[i], t));
         return out;
     }
     if (a.IsNumber() && b.IsNumber())
-        return json::Value(a.number + (b.number - a.number) * t);
+        return json::Value(a.NumberOr() + (b.NumberOr() - a.NumberOr()) * t);
 
     const Dim ad = ParseDim(a), bd = ParseDim(b);
     if (ad.empty() || bd.empty())
@@ -190,8 +190,8 @@ void Evaluator::RunAnimation(const std::string& ref, const std::string& ns, cons
         if (type == "wait" && n) {
             json::Value scaler;
             if (Lookup(*n, "#wait_duration_scaler", vars, scaler) && scaler.IsNumber() &&
-                std::isfinite(scaler.number))
-                s.duration = std::clamp(s.duration * std::max(0.0, scaler.number), 0.0, 86400.0);
+                std::isfinite(scaler.NumberOr()))
+                s.duration = std::clamp(s.duration * std::max(0.0, scaler.NumberOr()), 0.0, 86400.0);
         }
         if (!sheet)
             s.duration = std::max(0.01, s.duration);
@@ -211,7 +211,7 @@ void Evaluator::RunAnimation(const std::string& ref, const std::string& ns, cons
         if (const auto dot = cur.find('.'); dot != std::string::npos)
             currentNs = cur.substr(cur.starts_with('@') ? 1 : 0, dot - (cur.starts_with('@') ? 1 : 0));
         const auto* next = def.Find("next");
-        cur = next && next->IsString() ? next->string : std::string();
+        cur = next && next->IsString() ? next->StringOrEmpty() : std::string();
         if (next && next->IsObject())
             inlineDef = *next;
         const bool loop = (type == "aseprite_flip_book" || type == "flip_book") &&
@@ -298,7 +298,8 @@ void Evaluator::RunAnimation(const std::string& ref, const std::string& ns, cons
             return it->second;
         if (n) {
             const auto* v = n->Get(type == "clip" ? "clip_ratio" : type.c_str());
-            if (v && (v->IsArray() || v->IsNumber() || (v->IsString() && !v->string.starts_with('@'))))
+            if (v &&
+                (v->IsArray() || v->IsNumber() || (v->IsString() && !v->StringOrEmpty().starts_with('@'))))
                 return *v;
         }
         if (type == "alpha")
@@ -383,25 +384,27 @@ void Evaluator::RunAnimation(const std::string& ref, const std::string& ns, cons
             const int frame =
                 static_cast<int>(std::clamp(std::floor(sample * fps), 0.0, static_cast<double>(frames - 1)));
             double ix = 0, iy = 0, sx = 0, sy = 0;
-            if (const auto* uv = def.Find("initial_uv"); uv && uv->IsArray() && uv->array.size() >= 2) {
-                ix = uv->array[0].NumberOr(0);
-                iy = uv->array[1].NumberOr(0);
+            if (const auto* uv = def.Find("initial_uv");
+                uv && uv->IsArray() && uv->ArrayOrEmpty().size() >= 2) {
+                ix = uv->ArrayOrEmpty()[0].NumberOr(0);
+                iy = uv->ArrayOrEmpty()[1].NumberOr(0);
             }
-            if (const auto* fs = def.Find("frame_step"); fs && fs->IsArray() && fs->array.size() >= 2) {
-                sx = fs->array[0].NumberOr(0);
-                sy = fs->array[1].NumberOr(0);
+            if (const auto* fs = def.Find("frame_step");
+                fs && fs->IsArray() && fs->ArrayOrEmpty().size() >= 2) {
+                sx = fs->ArrayOrEmpty()[0].NumberOr(0);
+                sy = fs->ArrayOrEmpty()[1].NumberOr(0);
             } else if (const auto* fs = def.Find("frame_step"); fs && fs->IsNumber()) {
                 if (str(def, "orientation") == "vertical")
-                    sy = fs->number;
+                    sy = fs->NumberOr();
                 else
-                    sx = fs->number;
+                    sx = fs->NumberOr();
             } else if (n) {
                 const auto* uv = n->Get("uv_size");
-                if (uv && uv->IsArray() && uv->array.size() >= 2) {
+                if (uv && uv->IsArray() && uv->ArrayOrEmpty().size() >= 2) {
                     if (str(def, "orientation") == "vertical")
-                        sy = uv->array[1].NumberOr(0);
+                        sy = uv->ArrayOrEmpty()[1].NumberOr(0);
                     else
-                        sx = uv->array[0].NumberOr(0);
+                        sx = uv->ArrayOrEmpty()[0].NumberOr(0);
                 }
             }
             auto uv = json::Value::MakeArray();
@@ -415,7 +418,7 @@ void Evaluator::RunAnimation(const std::string& ref, const std::string& ns, cons
                                                  Ease(str(def, "easing"), d > 0 ? elapsed / d : 1));
             if (type == "alpha" && value.IsNumber() && def.Find("scale_from_starting_alpha") &&
                 Truthy(*def.Find("scale_from_starting_alpha")))
-                value.number *= n ? n->Num("alpha", 1) : 1;
+                value.As<double>() *= n ? n->Num("alpha", 1) : 1;
             rec.written[type] = std::move(value);
         }
         if (!complete) {
@@ -441,7 +444,7 @@ void Evaluator::RunAnimation(const std::string& ref, const std::string& ns, cons
         notify(str(def, "end_event"), deadline);
         const auto* destroy = def.Find("destroy_at_end");
         if (destroy && n) {
-            const std::string name = destroy->IsBool() && destroy->boolean ? n->id : destroy->StringOr("");
+            const std::string name = destroy->IsBool() && destroy->BoolOr() ? n->id : destroy->StringOr("");
 
             for (const auto* scope = activeScope; !name.empty() && scope; scope = scope->parent) {
                 if (scope->owner && scope->owner->id == name) {
@@ -501,9 +504,9 @@ void Evaluator::ApplyAnimations(LNode& n, const std::string& instanceKey, const 
     auto run = [&](const json::Value& v, const std::string& slot) {
         std::string key;
         std::unordered_map<std::string, json::Value> changes;
-        if (v.IsString() && v.string.starts_with('@') && seen.insert(v.string).second) {
-            key = instanceKey + "|" + v.string;
-            RunAnimation(v.string, n.src->ns, key, &n, changes, vars);
+        if (v.IsString() && v.StringOrEmpty().starts_with('@') && seen.insert(v.StringOrEmpty()).second) {
+            key = instanceKey + "|" + v.StringOrEmpty();
+            RunAnimation(v.StringOrEmpty(), n.src->ns, key, &n, changes, vars);
         } else if (v.IsObject() && v.Find("anim_type")) {
             key = instanceKey + "|inline:" + slot;
             RunAnimation("", n.src->ns, key, &n, changes, vars, &v);
@@ -522,11 +525,11 @@ void Evaluator::ApplyAnimations(LNode& n, const std::string& instanceKey, const 
     if (const auto* list = n.Get("anims")) {
         constexpr std::size_t maxEntries = 256;
         if (list->IsArray()) {
-            for (size_t i = 0; i < std::min(list->array.size(), maxEntries); ++i)
-                run(list->array[i], "anims:" + std::to_string(i));
+            for (size_t i = 0; i < std::min(list->ArrayOrEmpty().size(), maxEntries); ++i)
+                run(list->ArrayOrEmpty()[i], "anims:" + std::to_string(i));
         } else if (list->IsObject() && !list->Find("anim_type")) {
             std::size_t count = 0;
-            for (const auto& [name, track] : list->object) {
+            for (const auto& [name, track] : list->ObjectOrEmpty()) {
                 if (count++ >= maxEntries)
                     break;
                 run(track, "anims:name:" + name);

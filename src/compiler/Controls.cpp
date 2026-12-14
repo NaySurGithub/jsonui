@@ -17,14 +17,16 @@ bool IsNameChar(char c) {
 }
 
 std::string Literal(const json::Value& v, bool expression) {
-    switch (v.type) {
+    switch (v.GetType()) {
     case json::Value::Type::Bool:
-        return v.boolean ? "true" : "false";
+        return v.BoolOr() ? "true" : "false";
     case json::Value::Type::Number:
         return v.Dump();
 
     case json::Value::Type::String:
-        return expression && !(v.string.size() > 1 && v.string[0] == '#') ? "'" + v.string + "'" : v.string;
+        return expression && !(v.StringOrEmpty().size() > 1 && v.StringOrEmpty()[0] == '#')
+                   ? "'" + v.StringOrEmpty() + "'"
+                   : v.StringOrEmpty();
     case json::Value::Type::Null:
         return expression ? "null" : "";
     default:
@@ -50,9 +52,9 @@ json::Value SubstituteImpl(const json::Value& value, const VarScope& vars,
                            std::unordered_set<std::string>* unresolved, int depth) {
     if (depth > 16)
         return value;
-    switch (value.type) {
+    switch (value.GetType()) {
     case json::Value::Type::String: {
-        const std::string& s = value.string;
+        const std::string& s = value.StringOrEmpty();
         if (!s.contains('$'))
             return value;
         if (s.size() > 1 && s[0] == '$' && std::all_of(s.begin() + 1, s.end(), [](char c) {
@@ -91,19 +93,20 @@ json::Value SubstituteImpl(const json::Value& value, const VarScope& vars,
     }
     case json::Value::Type::Array: {
         json::Value out = json::Value::MakeArray();
-        out.array.reserve(value.array.size());
-        for (const json::Value& v : value.array)
-            out.array.push_back(SubstituteImpl(v, vars, unresolved, depth));
+        out.As<json::Value::Array>().reserve(value.ArrayOrEmpty().size());
+        for (const json::Value& v : value.ArrayOrEmpty())
+            out.Push(SubstituteImpl(v, vars, unresolved, depth));
         return out;
     }
     case json::Value::Type::Object: {
         json::Value out = json::Value::MakeObject();
-        for (const auto& member : value.object) {
+        for (const auto& member : value.ObjectOrEmpty()) {
             if (!member.first.empty() && member.first[0] == '$') {
-                out.object.emplace_back(member.first, member.second);
+                out.As<json::Value::Object>().emplace_back(member.first, member.second);
                 continue;
             }
-            out.object.emplace_back(member.first, SubstituteImpl(member.second, vars, unresolved, depth));
+            out.As<json::Value::Object>().emplace_back(
+                member.first, SubstituteImpl(member.second, vars, unresolved, depth));
         }
         return out;
     }
@@ -150,8 +153,8 @@ class Builder {
         std::string resolvedKey = key;
         if (key.contains('$')) {
             const auto value = Sub(json::Value(key), parentVars, &report.unresolvedVariables);
-            if (value.IsString() && !value.string.empty())
-                resolvedKey = value.string;
+            if (value.IsString() && !value.StringOrEmpty().empty())
+                resolvedKey = value.StringOrEmpty();
         }
         std::string ref;
         std::string name = SplitName(resolvedKey, &ref);
@@ -220,7 +223,7 @@ class Builder {
         for (const Layer& layer : layers) {
             if (!layer.json->IsObject())
                 continue;
-            for (const auto& member : layer.json->object) {
+            for (const auto& member : layer.json->ObjectOrEmpty()) {
                 if (member.first.empty() || member.first[0] != '$')
                     continue;
                 AssignVariable(writable(), member.first, member.second, &chainDefaults);
@@ -228,39 +231,39 @@ class Builder {
             if (const json::Value* conditional = layer.json->Find("variables")) {
                 if (!conditional->IsArray())
                     continue;
-                for (const json::Value& entry : conditional->array) {
+                for (const json::Value& entry : conditional->ArrayOrEmpty()) {
                     if (!entry.IsObject())
                         continue;
                     bool apply = true;
                     if (const json::Value* requiresJson = entry.Find("requires")) {
                         json::Value condition =
                             Sub(*requiresJson, ownVars ? *ownVars : parentVars, &report.unresolvedVariables);
-                        if (condition.IsString() && UsesBindings(condition.string)) {
+                        if (condition.IsString() && UsesBindings(condition.StringOrEmpty())) {
                             json::Value result;
-                            if (EvaluateScreenCondition(condition.string, result)) {
+                            if (EvaluateScreenCondition(condition.StringOrEmpty(), result)) {
                                 apply = Truthy(result);
                             } else {
 
                                 json::Value deferred = json::Value::MakeObject();
                                 deferred.Set("requires", condition);
-                                for (const auto& [key, value] : entry.object)
+                                for (const auto& [key, value] : entry.ObjectOrEmpty())
                                     if (key.starts_with('$'))
                                         deferred.Set(key,
                                                      Sub(value, ownVars ? *ownVars : parentVars, nullptr));
                                 runtimeConditions.push_back(std::move(deferred));
                                 continue;
                             }
-                        } else if (condition.IsString() && IsExpression(condition.string)) {
+                        } else if (condition.IsString() && IsExpression(condition.StringOrEmpty())) {
                             ExprEnv env;
                             json::Value result;
-                            apply = EvalExpression(condition.string, env, result) && Truthy(result);
+                            apply = EvalExpression(condition.StringOrEmpty(), env, result) && Truthy(result);
                         } else {
                             apply = Truthy(condition);
                         }
                     }
                     if (!apply)
                         continue;
-                    for (const auto& member : entry.object)
+                    for (const auto& member : entry.ObjectOrEmpty())
                         if (!member.first.empty() && member.first[0] == '$')
                             AssignVariable(writable(), member.first, member.second, &chainDefaults);
                 }
@@ -275,7 +278,7 @@ class Builder {
         for (const Layer& layer : layers) {
             if (!layer.json->IsObject())
                 continue;
-            for (const auto& member : layer.json->object) {
+            for (const auto& member : layer.json->ObjectOrEmpty()) {
                 const std::string& k = member.first;
                 if (k.empty() || k[0] == '$' || k == "variables" || k == "modifications" || k == "namespace")
                     continue;
@@ -283,8 +286,8 @@ class Builder {
 
                     childList.clear();
 
-                    if (member.second.IsString() && !member.second.string.empty() &&
-                        member.second.string[0] == '$')
+                    if (member.second.IsString() && !member.second.StringOrEmpty().empty() &&
+                        member.second.StringOrEmpty()[0] == '$')
                         MergeChildren(childList,
                                       substitutedLists.emplace_back(
                                           Sub(member.second, vars, &report.unresolvedVariables)),
@@ -295,11 +298,11 @@ class Builder {
 
                     bindingList.clear();
                     const json::Value* list = &member.second;
-                    if (list->IsString() && !list->string.empty() && list->string[0] == '$')
+                    if (list->IsString() && !list->StringOrEmpty().empty() && list->StringOrEmpty()[0] == '$')
                         list = &substitutedLists.emplace_back(
                             Sub(member.second, vars, &report.unresolvedVariables));
                     if (list->IsArray())
-                        for (const json::Value& b : list->array)
+                        for (const json::Value& b : list->ArrayOrEmpty())
                             bindingList.push_back(&b);
                 } else {
                     auto existing = std::ranges::find_if(propRefs, [&](const auto& p) {
@@ -315,8 +318,9 @@ class Builder {
 
         if (name.size() > 1 && name[0] == '$') {
             const json::Value resolved = Sub(json::Value(name), ownVars ? *ownVars : parentVars, nullptr);
-            if (resolved.IsString() && !resolved.string.empty() && !resolved.string.contains('$'))
-                name = resolved.string;
+            if (resolved.IsString() && !resolved.StringOrEmpty().empty() &&
+                !resolved.StringOrEmpty().contains('$'))
+                name = resolved.StringOrEmpty();
         }
         auto node = std::make_unique<Node>();
         node->name = name;
@@ -326,20 +330,22 @@ class Builder {
         report.nodes++;
 
         json::Value substituted = json::Value::MakeObject();
-        substituted.object.reserve(propRefs.size());
+        substituted.As<json::Value::Object>().reserve(propRefs.size());
         for (const auto& [k, v] : propRefs)
-            substituted.object.emplace_back(*k, Sub(*v, vars, &report.unresolvedVariables));
+            substituted.As<json::Value::Object>().emplace_back(*k,
+                                                               Sub(*v, vars, &report.unresolvedVariables));
         if (const json::Value* ignored = substituted.Find("ignored")) {
             json::Value value = *ignored;
-            if (value.IsString() && IsExpression(value.string) && !UsesBindings(value.string)) {
+            if (value.IsString() && IsExpression(value.StringOrEmpty()) &&
+                !UsesBindings(value.StringOrEmpty())) {
                 ExprEnv env;
                 json::Value result;
-                if (EvalExpression(value.string, env, result))
+                if (EvalExpression(value.StringOrEmpty(), env, result))
                     value = result;
             }
             if (value.IsBool() || value.IsNumber() ||
-                (value.IsString() && !IsExpression(value.string) && !value.string.empty() &&
-                 value.string[0] != '#')) {
+                (value.IsString() && !IsExpression(value.StringOrEmpty()) && !value.StringOrEmpty().empty() &&
+                 value.StringOrEmpty()[0] != '#')) {
                 if (Truthy(value))
                     return nullptr;
                 substituted.Erase("ignored");
@@ -381,8 +387,8 @@ class Builder {
 
         if (node->type == "grid") {
             if (const json::Value* tmpl = node->props.Find("grid_item_template");
-                tmpl && tmpl->IsString() && !tmpl->string.empty()) {
-                std::string base = tmpl->string;
+                tmpl && tmpl->IsString() && !tmpl->StringOrEmpty().empty()) {
+                std::string base = tmpl->StringOrEmpty();
                 if (base[0] == '@')
                     base.erase(0, 1);
                 const size_t dot = base.find('.');
@@ -422,11 +428,11 @@ class Builder {
         };
         const auto parseFactory = [&](const json::Value& factory) {
             if (const auto* ids = factory.Find("control_ids"); ids && ids->IsObject()) {
-                for (const auto& [id, value] : ids->object) {
-                    if (!value.IsString() || value.string.empty())
+                for (const auto& [id, value] : ids->ObjectOrEmpty()) {
+                    if (!value.IsString() || value.StringOrEmpty().empty())
                         continue;
                     std::string ref;
-                    std::string name = SplitName(value.string, &ref);
+                    std::string name = SplitName(value.StringOrEmpty(), &ref);
                     if (ref.empty() && !name.empty()) {
                         ref = name;
                         if (const auto dot = name.find('.'); dot != std::string::npos)
@@ -437,8 +443,9 @@ class Builder {
                     addTemplate(id, name + "@" + ref);
                 }
             }
-            if (const auto* n = factory.Find("control_name"); n && n->IsString() && !n->string.empty()) {
-                std::string ref = n->string;
+            if (const auto* n = factory.Find("control_name");
+                n && n->IsString() && !n->StringOrEmpty().empty()) {
+                std::string ref = n->StringOrEmpty();
                 if (ref[0] == '@')
                     ref.erase(0, 1);
                 const auto dot = ref.find('.');
@@ -456,13 +463,13 @@ class Builder {
                 break;
             const json::Value* factory = child->props.Find("factory");
             const json::Value* name = factory && factory->IsObject() ? factory->Find("name") : nullptr;
-            if (!name || !name->IsString() || name->string != "chat_item_factory")
+            if (!name || !name->IsString() || name->StringOrEmpty() != "chat_item_factory")
                 continue;
             node->type = "custom";
             node->props.Set("type", json::Value(std::string("custom")));
             node->props.Set("renderer", json::Value(std::string("chat_renderer")));
             json::Value zero = json::Value::MakeArray();
-            zero.array = {json::Value(0), json::Value(0)};
+            zero.As<json::Value::Array>() = {json::Value(0), json::Value(0)};
             node->props.Set("size", zero);
             node->props.Set("max_size", zero);
             node->children.clear();
@@ -528,7 +535,7 @@ class Builder {
                 chainDefaults->erase(name);
             vars.erase(DefaultMark(name));
         }
-        if (value.IsString() && value.string.contains('$')) {
+        if (value.IsString() && value.StringOrEmpty().contains('$')) {
             vars[name] = Sub(value, vars, nullptr);
             return;
         }
@@ -538,10 +545,10 @@ class Builder {
     void MergeChildren(std::vector<ChildEntry>& list, const json::Value& controls, const std::string& ns) {
         if (!controls.IsArray())
             return;
-        for (const json::Value& element : controls.array) {
+        for (const json::Value& element : controls.ArrayOrEmpty()) {
             if (!element.IsObject())
                 continue;
-            for (const auto& member : element.object) {
+            for (const auto& member : element.ObjectOrEmpty()) {
 
                 list.push_back({member.first, &member.second, ns});
             }

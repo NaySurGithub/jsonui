@@ -10,35 +10,10 @@ namespace jsonui {
 namespace {
 using library = engine::UiLibrary;
 
-bool equal(const value& a, const value& b) {
-    if (a.type != b.type)
-        return false;
-    switch (a.type) {
-    case value::Type::Null:
-        return true;
-    case value::Type::Bool:
-        return a.boolean == b.boolean;
-    case value::Type::Number:
-        return a.number == b.number;
-    case value::Type::String:
-        return a.string == b.string;
-    case value::Type::Array:
-        return a.array.size() == b.array.size() &&
-               std::equal(a.array.begin(), a.array.end(), b.array.begin(), equal);
-    case value::Type::Object:
-        return a.object.size() == b.object.size() &&
-               std::equal(a.object.begin(), a.object.end(), b.object.begin(),
-                          [](const auto& x, const auto& y) {
-                              return x.first == y.first && equal(x.second, y.second);
-                          });
-    }
-    return false;
-}
-
 bool assign(bindings& map, std::string_view key, value v) {
     auto it = map.find(std::string(key));
     if (it != map.end()) {
-        if (equal(it->second, v))
+        if (it->second == v)
             return false;
         it->second = std::move(v);
     } else
@@ -59,7 +34,7 @@ void emit(frame& out, const engine::LNode& n, rect clip, bool clipping = true,
     const rect bounds{n.ax, n.ay, n.w, n.h};
     const auto viewport = rect{0, 0, out.viewport.width, out.viewport.height};
     if (const auto* allowed = n.Get("allow_clipping"); allowed && allowed->IsBool())
-        clipping = allowed->boolean;
+        clipping = allowed->BoolOr();
     if (n.Bool("clips_children", false) && n.type != "button")
         clip = intersect(clip, bounds);
     if (n.progressClip) {
@@ -336,7 +311,7 @@ void screen::set_collection(std::string_view name, std::vector<bindings> rows) {
                            return false;
                        return std::ranges::all_of(a, [&](const auto& entry) {
                            const auto found = b.find(entry.first);
-                           return found != b.end() && equal(entry.second, found->second);
+                           return found != b.end() && entry.second == found->second;
                        });
                    }))
         return;

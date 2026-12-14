@@ -189,8 +189,8 @@ int main() {
         CHECK(node.property_bag.Find("#row_collection_index")->NumberOr(-1) == rows);
         CHECK(node.property_bag.Find("#amount")->NumberOr(-1) == 3 + 2 * rows);
         const auto* all = node.property_bag.Find("#collections");
-        CHECK(all && all->IsArray() && all->array.size() == 1);
-        CHECK(all->array[0].Find("collection_index")->NumberOr(-1) == rows);
+        CHECK(all && all->IsArray() && all->ArrayOrEmpty().size() == 1);
+        CHECK(all->ArrayOrEmpty()[0].Find("collection_index")->NumberOr(-1) == rows);
         ++rows;
     }
     CHECK(rows == 2);

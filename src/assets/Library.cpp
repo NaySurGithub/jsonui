@@ -35,37 +35,9 @@ using reference::SplitName;
 
 namespace {
 std::string ElementName(const json::Value& element) {
-    if (element.IsObject() && !element.object.empty())
-        return SplitName(element.object[0].first);
+    if (element.IsObject() && !element.ObjectOrEmpty().empty())
+        return SplitName(element.ObjectOrEmpty()[0].first);
     return {};
-}
-
-bool Equal(const json::Value& a, const json::Value& b) {
-    if (a.type != b.type)
-        return false;
-    switch (a.type) {
-    case json::Value::Type::Null:
-        return true;
-    case json::Value::Type::Bool:
-        return a.boolean == b.boolean;
-    case json::Value::Type::Number:
-        return a.number == b.number;
-    case json::Value::Type::String:
-        return a.string == b.string;
-    case json::Value::Type::Array:
-        return a.array.size() == b.array.size() &&
-               std::equal(a.array.begin(), a.array.end(), b.array.begin(), Equal);
-    case json::Value::Type::Object:
-        if (a.object.size() != b.object.size())
-            return false;
-        for (const auto& [key, v] : a.object) {
-            auto* other = b.Find(key);
-            if (!other || !Equal(v, *other))
-                return false;
-        }
-        return true;
-    }
-    return false;
 }
 
 void ApplyModification(json::Value& def, const json::Value& mod) {
@@ -74,7 +46,7 @@ void ApplyModification(json::Value& def, const json::Value& mod) {
     if (!operation || !operation->IsString())
         return;
     const std::string name = arrayName ? arrayName->StringOr("controls") : "controls";
-    const std::string& op = operation->string;
+    const std::string& op = operation->StringOrEmpty();
     auto* array = def.Find(name);
     if (!array || !array->IsArray()) {
         if (op != "insert_back" && op != "insert_front")
@@ -82,19 +54,19 @@ void ApplyModification(json::Value& def, const json::Value& mod) {
         def.Set(name, json::Value::MakeArray());
         array = def.Find(name);
     }
-    auto& elements = array->array;
+    auto& elements = array->As<json::Value::Array>();
     const auto match = [&](const json::Value& element, const json::Value& selector) {
         if (selector.IsString())
-            return ElementName(element) == SplitName(selector.string);
-        if (!selector.IsObject() || selector.object.empty())
+            return ElementName(element) == SplitName(selector.StringOrEmpty());
+        if (!selector.IsObject() || selector.ObjectOrEmpty().empty())
             return false;
-        for (const auto& [k, v] : selector.object) {
+        for (const auto& [k, v] : selector.ObjectOrEmpty()) {
             if (k == "control_name" && name == "controls") {
-                if (!v.IsString() || ElementName(element) != SplitName(v.string))
+                if (!v.IsString() || ElementName(element) != SplitName(v.StringOrEmpty()))
                     return false;
             } else {
                 const auto* actual = element.Find(k);
-                if (!actual || !Equal(*actual, v))
+                if (!actual || !actual->Equivalent(v))
                     return false;
             }
         }
@@ -122,7 +94,7 @@ void ApplyModification(json::Value& def, const json::Value& mod) {
     std::vector<json::Value> values;
     if (payload) {
         if (payload->IsArray())
-            values = payload->array;
+            values = payload->ArrayOrEmpty();
         else
             values.push_back(*payload);
     }
@@ -138,7 +110,7 @@ void ApplyModification(json::Value& def, const json::Value& mod) {
         size_t moving = find(target);
         if (moving == elements.size() && !values.empty()) {
             const auto& v = values.front();
-            if (name == "controls" && v.IsObject() && !v.object.empty())
+            if (name == "controls" && v.IsObject() && !v.ObjectOrEmpty().empty())
                 moving = find(json::Value(ElementName(v)));
             else
                 moving = find(v);
@@ -271,14 +243,15 @@ bool UiLibrary::Scan() {
                 if (!file::Read(defs, text) || !json::Value::Parse(text, manifest, error)) {
                     problems.push_back(defs.string() + ": " + error);
                 } else if (const auto* list = manifest.Find("ui_defs"); list && list->IsArray()) {
-                    for (const auto& item : list->array) {
+                    for (const auto& item : list->ArrayOrEmpty()) {
                         if (!item.IsString())
                             continue;
-                        const fs::path p(item.string);
+                        const fs::path p(item.StringOrEmpty());
                         const auto normalized = p.lexically_normal();
-                        if (p.is_absolute() || p.has_root_name() || item.string.contains('\\') ||
+                        if (p.is_absolute() || p.has_root_name() || item.StringOrEmpty().contains('\\') ||
                             normalized.empty() || *normalized.begin() == "..") {
-                            problems.push_back(defs.string() + ": unsafe ui_defs path " + item.string);
+                            problems.push_back(defs.string() + ": unsafe ui_defs path " +
+                                               item.StringOrEmpty());
                             continue;
                         }
                         auto rel = normalized.generic_string();
@@ -325,7 +298,7 @@ bool UiLibrary::Scan() {
             }
             std::string ns;
             if (const auto* n = doc.Find("namespace"); n && n->IsString())
-                ns = n->string;
+                ns = n->StringOrEmpty();
             if (ns.empty()) {
                 const auto inherited = fileNamespaces.find(rel);
                 if (inherited == fileNamespaces.end())
@@ -386,7 +359,7 @@ const Vars& UiLibrary::GlobalVariables() {
                 problems.push_back(path + ": " + error);
                 continue;
             }
-            for (const auto& member : root.object)
+            for (const auto& member : root.ObjectOrEmpty())
                 if (!member.first.empty() && member.first[0] == '$') {
                     std::string name = member.first;
                     const size_t bar = name.find('|');
@@ -410,7 +383,7 @@ void UiLibrary::LoadNamespace(const std::string& nsName, Namespace& ns) {
         if (!file.document)
             continue;
         const json::Value& doc = *file.document;
-        for (const auto& member : doc.object) {
+        for (const auto& member : doc.ObjectOrEmpty()) {
             if (member.first == "namespace" || !member.second.IsObject())
                 continue;
             const std::string name = SplitName(member.first);
@@ -437,9 +410,9 @@ void UiLibrary::LoadNamespace(const std::string& nsName, Namespace& ns) {
             auto existing = ns.defs.find(name);
             if (mods && mods->IsArray() && existing != ns.defs.end()) {
                 json::Value patched = *existing->second.json;
-                for (const json::Value& mod : mods->array)
+                for (const json::Value& mod : mods->ArrayOrEmpty())
                     ApplyModification(patched, mod);
-                for (const auto& prop : member.second.object)
+                for (const auto& prop : member.second.ObjectOrEmpty())
                     if (prop.first != "modifications" && prop.first != "controls")
                         patched.Set(prop.first, prop.second);
                 documents.push_back(std::move(patched));
@@ -449,7 +422,7 @@ void UiLibrary::LoadNamespace(const std::string& nsName, Namespace& ns) {
                        (!member.first.contains('@') || member.first == existing->second.key)) {
 
                 json::Value merged = *existing->second.json;
-                for (const auto& prop : member.second.object)
+                for (const auto& prop : member.second.ObjectOrEmpty())
                     merged.Set(prop.first, prop.second);
                 documents.push_back(std::move(merged));
                 def.json = &documents.back();
@@ -462,9 +435,9 @@ void UiLibrary::LoadNamespace(const std::string& nsName, Namespace& ns) {
 
 std::shared_ptr<UiLibrary> UiLibrary::WithDocument(std::shared_ptr<UiLibrary> base, json::Value document) {
     const auto* nsValue = document.Find("namespace");
-    if (!nsValue || !nsValue->IsString() || nsValue->string.empty())
+    if (!nsValue || !nsValue->IsString() || nsValue->StringOrEmpty().empty())
         throw std::invalid_argument("jsonui: document requires a namespace");
-    const auto ns = nsValue->string;
+    const auto ns = nsValue->StringOrEmpty();
     auto result = std::make_shared<UiLibrary>();
     if (base) {
         result->roots = base->roots;

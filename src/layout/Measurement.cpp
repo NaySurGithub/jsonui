@@ -22,19 +22,19 @@ void Evaluator::GridDimensions(const LNode& n, int& cols, int& rows) const {
         const double n = v.NumberOr(1);
         return std::isfinite(n) ? static_cast<int>(std::clamp(n, 1.0, 16384.0)) : 1;
     };
-    if (const json::Value* d = n.Get("grid_dimensions"); d && d->IsArray() && d->array.size() >= 2) {
-        cols = dimension(d->array[0]);
-        rows = dimension(d->array[1]);
+    if (const json::Value* d = n.Get("grid_dimensions"); d && d->IsArray() && d->ArrayOrEmpty().size() >= 2) {
+        cols = dimension(d->ArrayOrEmpty()[0]);
+        rows = dimension(d->ArrayOrEmpty()[1]);
     }
     if (const json::Value* b = n.Get("grid_dimension_binding"); b) {
         json::Value v;
         if (b->IsArray())
             v = *b;
         else if (b->IsString())
-            data.Global(b->string, v);
-        if (v.IsArray() && v.array.size() >= 2) {
-            cols = dimension(v.array[0]);
-            rows = dimension(v.array[1]);
+            data.Global(b->StringOrEmpty(), v);
+        if (v.IsArray() && v.ArrayOrEmpty().size() >= 2) {
+            cols = dimension(v.ArrayOrEmpty()[0]);
+            rows = dimension(v.ArrayOrEmpty()[1]);
         }
     }
     if (cols < 1)
@@ -45,14 +45,14 @@ void Evaluator::GridDimensions(const LNode& n, int& cols, int& rows) const {
 
 bool Evaluator::StackVertical(const LNode& n) {
     const json::Value* o = n.Get("orientation");
-    return !(o && o->IsString() && o->string == "horizontal");
+    return !(o && o->IsString() && o->StringOrEmpty() == "horizontal");
 }
 
 void Evaluator::SizeSpecs(LNode& n, Dim& w, Dim& h) const {
     const json::Value* size = n.Get("size");
-    if (size && size->IsArray() && size->array.size() >= 2) {
-        w = ParseDim(size->array[0]);
-        h = ParseDim(size->array[1]);
+    if (size && size->IsArray() && size->ArrayOrEmpty().size() >= 2) {
+        w = ParseDim(size->ArrayOrEmpty()[0]);
+        h = ParseDim(size->ArrayOrEmpty()[1]);
     } else if (size && size->IsString()) {
         w = h = ParseDim(*size);
     }
@@ -96,9 +96,9 @@ void Evaluator::Intrinsic(LNode& n, float pw, const Dim& wd, float& iw, float& i
         if (Known(fixed))
             wrap = fixed;
         float maxW = kUnknown;
-        if (const json::Value* m = n.Get("max_size"); m && m->IsArray() && m->array.size() >= 2) {
+        if (const json::Value* m = n.Get("max_size"); m && m->IsArray() && m->ArrayOrEmpty().size() >= 2) {
             float t = kUnknown;
-            Dim md = ParseDim(m->array[0]);
+            Dim md = ParseDim(m->ArrayOrEmpty()[0]);
             DimContext mc;
             mc.parent = pw;
             if (!md.empty() && !UsesKind(md, Term::Default) && EvalDim(md, mc, t) && t > 0)
@@ -139,9 +139,10 @@ void Evaluator::Intrinsic(LNode& n, float pw, const Dim& wd, float& iw, float& i
                 ih = static_cast<float>(th);
             }
         }
-        if (const auto* base = n.Get("base_size"); base && base->IsArray() && base->array.size() == 2) {
-            const float bw = static_cast<float>(base->array[0].NumberOr(0));
-            const float bh = static_cast<float>(base->array[1].NumberOr(0));
+        if (const auto* base = n.Get("base_size");
+            base && base->IsArray() && base->ArrayOrEmpty().size() == 2) {
+            const float bw = static_cast<float>(base->ArrayOrEmpty()[0].NumberOr(0));
+            const float bh = static_cast<float>(base->ArrayOrEmpty()[1].NumberOr(0));
             if (bw > 0 && bh > 0 && std::isfinite(bw) && std::isfinite(bh)) {
                 iw = bw;
                 ih = bh;
@@ -205,19 +206,19 @@ void Evaluator::LayoutText(const std::string& text, float scale, FontKind font, 
 void Evaluator::ClampSize(const LNode& n, float pw, float ph, float& w, float& h, int onlyAxis) const {
     auto limit = [&](const char* key, bool isMax) {
         const json::Value* v = n.Get(key);
-        if (!v || !v->IsArray() || v->array.size() < 2)
+        if (!v || !v->IsArray() || v->ArrayOrEmpty().size() < 2)
             return;
         for (int axis = 0; axis < 2; axis++) {
             if (onlyAxis >= 0 && axis != onlyAxis)
                 continue;
             if (!Known(axis == 0 ? w : h))
                 continue;
-            const json::Value& e = v->array[static_cast<size_t>(axis)];
-            if (e.IsString() && e.string == "default")
+            const json::Value& e = v->ArrayOrEmpty()[static_cast<size_t>(axis)];
+            if (e.IsString() && e.StringOrEmpty() == "default")
                 continue;
 
-            if (isMax &&
-                ((e.IsNumber() && e.number == 0) || (e.IsString() && (e.string == "0" || e.string == "0px"))))
+            if (isMax && ((e.IsNumber() && e.NumberOr() == 0) ||
+                          (e.IsString() && (e.StringOrEmpty() == "0" || e.StringOrEmpty() == "0px"))))
                 continue;
             const Dim d = ParseDim(e);
             if (d.empty())
@@ -326,8 +327,8 @@ void Evaluator::GridShape(const LNode& n, const std::vector<LNode*>& live, float
 
 bool Evaluator::GridCell(const LNode& grid, const LNode& child, size_t index, int cols, int rows, size_t& col,
                          size_t& row) {
-    if (const auto* p = child.Get("grid_position"); p && p->IsArray() && p->array.size() >= 2) {
-        const double c = p->array[0].NumberOr(-1), r = p->array[1].NumberOr(-1);
+    if (const auto* p = child.Get("grid_position"); p && p->IsArray() && p->ArrayOrEmpty().size() >= 2) {
+        const double c = p->ArrayOrEmpty()[0].NumberOr(-1), r = p->ArrayOrEmpty()[1].NumberOr(-1);
 
         if (!grid.Str("collection_name").empty() && grid.src && !grid.src->gridTemplate) {
             if (!std::isfinite(c) || !std::isfinite(r) || c < 0 || r < 0 || c >= cols || r >= 16384)
@@ -487,9 +488,9 @@ void Evaluator::AnchorPosition(const LNode& k, float pw, float ph, float& x, flo
 void Evaluator::Offset(const LNode& k, float pw, float ph, float& x, float& y) const {
     x = y = 0;
     const json::Value* o = k.Get("offset");
-    if (o && o->IsArray() && o->array.size() >= 2) {
+    if (o && o->IsArray() && o->ArrayOrEmpty().size() >= 2) {
         for (int axis = 0; axis < 2; axis++) {
-            const Dim d = ParseDim(o->array[static_cast<size_t>(axis)]);
+            const Dim d = ParseDim(o->ArrayOrEmpty()[static_cast<size_t>(axis)]);
             DimContext c;
             c.parent = axis == 0 ? pw : ph;
             c.parentX = k.w;
@@ -501,13 +502,13 @@ void Evaluator::Offset(const LNode& k, float pw, float ph, float& x, float& y) c
     }
     if (k.Bool("use_anchored_offset", false)) {
         if (const json::Value* v = k.bag.Find("#anchored_offset_value_x"); v && v->IsNumber())
-            x += static_cast<float>(v->number);
+            x += static_cast<float>(v->NumberOr());
         if (const json::Value* v = k.bag.Find("#anchored_offset_value_y"); v && v->IsNumber())
-            y += static_cast<float>(v->number);
+            y += static_cast<float>(v->NumberOr());
     }
-    if (const json::Value* v = k.bag.Find("#offset"); v && v->IsArray() && v->array.size() >= 2) {
-        x += static_cast<float>(v->array[0].NumberOr(0));
-        y += static_cast<float>(v->array[1].NumberOr(0));
+    if (const json::Value* v = k.bag.Find("#offset"); v && v->IsArray() && v->ArrayOrEmpty().size() >= 2) {
+        x += static_cast<float>(v->ArrayOrEmpty()[0].NumberOr(0));
+        y += static_cast<float>(v->ArrayOrEmpty()[1].NumberOr(0));
     }
 }
 

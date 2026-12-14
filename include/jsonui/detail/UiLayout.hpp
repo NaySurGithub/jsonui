@@ -207,12 +207,12 @@ struct LNode {
 
     std::string Str(const char* key, const std::string& fallback = {}) const {
         const json::Value* v = p.Find(key);
-        return v && v->IsString() ? v->string : fallback;
+        return v && v->IsString() ? v->StringOrEmpty() : fallback;
     }
 
     double Num(const char* key, double fallback) const {
         const json::Value* v = p.Find(key);
-        return v && v->IsNumber() ? v->number : fallback;
+        return v && v->IsNumber() ? v->NumberOr() : fallback;
     }
 
     bool Bool(const char* key, bool fallback) const {
@@ -220,9 +220,9 @@ struct LNode {
         if (!v)
             return fallback;
         if (v->IsBool())
-            return v->boolean;
+            return v->BoolOr();
         if (v->IsNumber())
-            return v->number != 0;
+            return v->NumberOr() != 0;
         return fallback;
     }
 

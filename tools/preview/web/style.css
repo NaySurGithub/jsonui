@@ -56,7 +56,7 @@ h2 { margin: 0; text-transform: uppercase; font-size: 11px; font-weight: 650; le
 .muted { color: var(--muted); font-size: 11px; }
 #packs { margin: 2px 0; overflow-wrap: anywhere; }
 
-button, input, select, textarea, .file-button {
+button:not(.monaco-editor *), input:not(.monaco-editor *), select:not(.monaco-editor *), textarea:not(.monaco-editor *), .file-button {
     font: inherit;
     color: inherit;
     background: #262a32;
@@ -69,7 +69,7 @@ button, input, select, textarea, .file-button {
 button, .file-button, select { cursor: pointer; }
 button:hover, .file-button:hover { background: #333a46; }
 button:disabled, input:disabled { opacity: .5; cursor: not-allowed; }
-button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-visible, .file-button:focus-within { outline: 2px solid var(--accent); outline-offset: 1px; }
+button:not(.monaco-editor *):focus-visible, input:not(.monaco-editor *):focus-visible, select:not(.monaco-editor *):focus-visible, textarea:not(.monaco-editor *):focus-visible, .file-button:focus-within { outline: 2px solid var(--accent); outline-offset: 1px; }
 button.primary { background: #b6cbf2; color: #151d2b; border-color: #b6cbf2; font-weight: 650; }
 button.primary:hover { background: #cdddf9; }
 .file-button { position: relative; text-align: center; display: inline-flex; justify-content: center; align-items: center; white-space: nowrap; }
@@ -190,3 +190,6 @@ button.primary:hover { background: #cdddf9; }
 #textures { flex: 1; width: 100%; min-height: 0; padding: 4px; font: 11px/1.5 ui-monospace, monospace; }
 #textures option { padding: 3px 2px; }
 #texture-count { margin: 0; }
+
+.monaco-mount { position: absolute; inset: 0; min-width: 0; min-height: 0; }
+#editor-engine { margin-left: auto; white-space: nowrap; }

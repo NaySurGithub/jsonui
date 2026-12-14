@@ -45,13 +45,15 @@ Supply the bindings and custom renderers expected by the selected resource pack.
 ./build/jsonui-inspect examples/demo demo.widgets 320 180
 ```
 
-The browser preview uses Conduit and Emscripten. In repository Settings > Pages, select GitHub Actions as the publishing source, then run the web preview workflow. Pages must be enabled by a repository administrator before deployment. The editor starts with a standalone JSON UI document and automatically indexes Minecraft textures and loads basic fonts. Textures are fetched on demand. Imported textures, resource packs, and vanilla UI templates are optional. Source edits compile live without overwriting the last valid preview. Set `JSONUI_CONDUIT_REF` to pin the Conduit revision.
+The browser preview uses Conduit and Emscripten. In repository Settings > Pages, select GitHub Actions as the publishing source, then run the web preview workflow. Pages must be enabled by a repository administrator before deployment. The editor starts with a standalone JSON UI document. Monaco provides JSON validation, syntax highlighting, snippets, and completion for controls, bindings, and indexed texture paths. The preview uses Minecraft bitmap glyphs, prefers imported Bedrock fonts, and retrieves official Minecraft bitmap sheets when the Bedrock assets do not include a font. Textures are fetched on demand. Imported textures, resource packs, and vanilla UI templates are optional. Source edits compile live without overwriting the last valid preview. Set `JSONUI_CONDUIT_REF` to pin the Conduit revision.
 
 ```sh
 emcmake cmake -S . -B build-web -G Ninja -DCMAKE_BUILD_TYPE=Release \
   -DJSONUI_BUILD_WEB_PREVIEW=ON -DJSONUI_BUILD_TESTS=OFF \
   -DJSONUI_BUILD_TOOLS=OFF -DJSONUI_CONDUIT_SOURCE_DIR=/path/to/conduit
 cmake --build build-web --parallel 2
+npm --prefix tools/preview install
+node tools/preview/build-editor.mjs build-web/site
 python3 -m http.server 8080 --directory build-web/site
 ```
 

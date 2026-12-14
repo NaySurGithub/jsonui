@@ -222,7 +222,7 @@ struct Interpreter {
                 break;
             char buf[512]{};
             if (conv == 's') {
-                const std::string text = value.IsString() ? value.string
+                const std::string text = value.IsString() ? value.StringOrEmpty()
                                          : value.IsNull() ? std::string()
                                                           : value.Dump();
                 std::snprintf(buf, sizeof(buf), spec.c_str(), text.c_str());
@@ -242,11 +242,11 @@ struct Interpreter {
 
     static bool Equal(const json::Value& a, const json::Value& b) {
         if (a.IsNumber() && b.IsNumber())
-            return a.number == b.number;
+            return a.NumberOr() == b.NumberOr();
         if (a.IsBool() && b.IsBool())
-            return a.boolean == b.boolean;
+            return a.BoolOr() == b.BoolOr();
         if (a.IsString() && b.IsString())
-            return a.string == b.string;
+            return a.StringOrEmpty() == b.StringOrEmpty();
         if (a.IsNull() && b.IsNull())
             return true;
         if (a.IsNull() || b.IsNull())
@@ -256,16 +256,16 @@ struct Interpreter {
 
     static double AsNumber(const json::Value& v) {
         if (v.IsNumber())
-            return v.number;
+            return v.NumberOr();
         if (v.IsBool())
-            return v.boolean ? 1.0 : 0.0;
+            return v.BoolOr() ? 1.0 : 0.0;
         if (v.IsString())
-            return std::atof(v.string.c_str());
+            return std::atof(v.StringOrEmpty().c_str());
         return 0.0;
     }
 
     static std::string Text(const Value& value) {
-        return value.IsString() ? value.string : value.IsNull() ? std::string{} : value.Dump();
+        return value.IsString() ? value.StringOrEmpty() : value.IsNull() ? std::string{} : value.Dump();
     }
 
     static Value Binary(Op op, const Value& a, const Value& b) {
@@ -281,17 +281,18 @@ struct Interpreter {
                     return a;
                 std::string result;
                 size_t begin = 0;
-                for (auto at = a.string.find(cut); at != std::string::npos; at = a.string.find(cut, begin)) {
-                    result.append(a.string, begin, at - begin);
+                for (auto at = a.StringOrEmpty().find(cut); at != std::string::npos;
+                     at = a.StringOrEmpty().find(cut, begin)) {
+                    result.append(a.StringOrEmpty(), begin, at - begin);
                     begin = at + cut.size();
                 }
-                result.append(a.string, begin);
+                result.append(a.StringOrEmpty(), begin);
                 return Value(std::move(result));
             }
             return Value(AsNumber(a) - AsNumber(b));
         case Op::multiply:
-            if (a.IsString() && a.string.contains('%'))
-                return Value(Format(a.string, b));
+            if (a.IsString() && a.StringOrEmpty().contains('%'))
+                return Value(Format(a.StringOrEmpty(), b));
             if (!a.IsString() && b.IsString())
                 return a;
             return Value(AsNumber(a) * AsNumber(b));
@@ -299,9 +300,9 @@ struct Interpreter {
             if (a.IsString()) {
                 const auto needle = b.IsNumber() ? std::string{} : Text(b);
                 if (needle.empty())
-                    return Value(a.string.empty() ? 1 : 0);
+                    return Value(a.StringOrEmpty().empty() ? 1 : 0);
                 int count = 0;
-                for (size_t at = 0; (at = a.string.find(needle, at)) != std::string::npos;
+                for (size_t at = 0; (at = a.StringOrEmpty().find(needle, at)) != std::string::npos;
                      at += needle.size())
                     ++count;
                 return Value(count);
@@ -344,11 +345,11 @@ struct Interpreter {
                 break;
             case Op::binding:
                 if (env.binding)
-                    env.binding(instruction.operand.string, next);
+                    env.binding(instruction.operand.StringOrEmpty(), next);
                 break;
             case Op::variable:
                 if (env.variable)
-                    env.variable(instruction.operand.string, next);
+                    env.variable(instruction.operand.StringOrEmpty(), next);
                 break;
             case Op::negate:
             case Op::logical_not:
@@ -366,10 +367,10 @@ struct Interpreter {
                 stack.pop_back();
                 break;
             }
-            if (next.IsNumber() && !std::isfinite(next.number))
+            if (next.IsNumber() && !std::isfinite(next.NumberOr()))
                 return false;
-            if (next.IsString() &&
-                (next.string.size() > max_source || (copied += next.string.size()) > max_strings))
+            if (next.IsString() && (next.StringOrEmpty().size() > max_source ||
+                                    (copied += next.StringOrEmpty().size()) > max_strings))
                 return false;
             stack.push_back(std::move(next));
         }
@@ -409,18 +410,19 @@ bool UsesBindings(std::string_view text) {
 }
 
 bool Truthy(const json::Value& v) {
-    switch (v.type) {
+    switch (v.GetType()) {
     case json::Value::Type::Bool:
-        return v.boolean;
+        return v.BoolOr();
     case json::Value::Type::Number:
-        return v.number != 0.0;
+        return v.NumberOr() != 0.0;
 
     case json::Value::Type::String:
-        return !v.string.empty() && v.string != "false" && v.string != "0" && v.string[0] != '$';
+        return !v.StringOrEmpty().empty() && v.StringOrEmpty() != "false" && v.StringOrEmpty() != "0" &&
+               v.StringOrEmpty()[0] != '$';
     case json::Value::Type::Array:
-        return !v.array.empty();
+        return !v.ArrayOrEmpty().empty();
     case json::Value::Type::Object:
-        return !v.object.empty();
+        return !v.ObjectOrEmpty().empty();
     default:
         return false;
     }
@@ -458,8 +460,8 @@ std::vector<std::string> ChatVisibilityRules(const std::vector<json::Value>& bin
             continue;
         std::string expanded;
         char quote = 0;
-        for (size_t i = 0; i < expr->string.size();) {
-            const char c = expr->string[i];
+        for (size_t i = 0; i < expr->StringOrEmpty().size();) {
+            const char c = expr->StringOrEmpty()[i];
             if (quote) {
                 expanded += c;
                 if (c == quote)
@@ -475,11 +477,11 @@ std::vector<std::string> ChatVisibilityRules(const std::vector<json::Value>& bin
             }
             if (c == '#') {
                 size_t end = i + 1;
-                while (
-                    end < expr->string.size() &&
-                    (std::isalnum(static_cast<unsigned char>(expr->string[end])) || expr->string[end] == '_'))
+                while (end < expr->StringOrEmpty().size() &&
+                       (std::isalnum(static_cast<unsigned char>(expr->StringOrEmpty()[end])) ||
+                        expr->StringOrEmpty()[end] == '_'))
                     ++end;
-                const std::string key = expr->string.substr(i, end - i);
+                const std::string key = expr->StringOrEmpty().substr(i, end - i);
                 const auto it = locals.find(key);
                 expanded += it == locals.end() ? key : "(" + it->second + ")";
                 i = end;
@@ -490,11 +492,11 @@ std::vector<std::string> ChatVisibilityRules(const std::vector<json::Value>& bin
         }
         if (expanded.size() > 8192)
             continue;
-        if (target->string == "#visible") {
+        if (target->StringOrEmpty() == "#visible") {
             if (expanded.contains("#text") || expanded.contains("#chat_text"))
                 rules.push_back(std::move(expanded));
         } else
-            locals.insert_or_assign(target->string, std::move(expanded));
+            locals.insert_or_assign(target->StringOrEmpty(), std::move(expanded));
     }
     return rules;
 }

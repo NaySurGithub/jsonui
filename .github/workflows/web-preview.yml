@@ -33,6 +33,17 @@ jobs:
             -DJSONUI_BUILD_WEB_PREVIEW=ON -DJSONUI_BUILD_TESTS=OFF -DJSONUI_BUILD_TOOLS=OFF \
             -DJSONUI_CONDUIT_SOURCE_DIR="$GITHUB_WORKSPACE/dependencies/conduit"
           cmake --build build-web --parallel 2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Build Monaco editor and language workers
+        run: |
+          npm --prefix tools/preview install --no-audit --no-fund
+          node tools/preview/build-editor.mjs build-web/site
+          test -s build-web/site/monaco/editor.js
+          test -s build-web/site/monaco/editor.css
+          test -s build-web/site/monaco/json.worker.js
+          test -s build-web/site/monaco/editor.worker.js
       - name: Index public Bedrock assets
         run: |
           git clone --depth 1 --filter=blob:none --no-checkout https://github.com/Mojang/bedrock-samples samples-index
@@ -43,6 +54,10 @@ jobs:
           node --input-type=module --check < build-web/site/preview.js
           node --input-type=module --check < build-web/site/editor.js
           node --input-type=module --check < build-web/site/zip.js
+          node --input-type=module --check < build-web/site/fonts.js
+          node --input-type=module --check < build-web/site/language.js
+          node --input-type=module --check < build-web/site/monaco-editor.js
+          node --test tools/preview/tests/*.test.mjs
           cp LICENSE build-web/site/LICENSE-jsonui.txt
           cp dependencies/conduit/LICENSE build-web/site/LICENSE-conduit.txt
           if [ -f build-web/_deps/glaze-src/LICENSE ]; then cp build-web/_deps/glaze-src/LICENSE build-web/site/LICENSE-glaze.txt; fi

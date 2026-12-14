@@ -13,9 +13,9 @@ namespace {
 bool flag(const control& node, const char* name, bool fallback = false) {
     if (const auto* value = node.properties.Find(name)) {
         if (value->IsBool())
-            return value->boolean;
+            return value->BoolOr();
         if (value->IsNumber())
-            return value->number != 0;
+            return value->NumberOr() != 0;
     }
     return fallback;
 }
@@ -28,7 +28,7 @@ std::string text(const control& node, const std::string& key) {
 
 double precedence(const control& node) {
     if (const auto* value = node.properties.Find("default_focus_precedence"); value && value->IsNumber())
-        return std::isfinite(value->number) ? value->number : 0;
+        return std::isfinite(value->NumberOr()) ? value->NumberOr() : 0;
     return 0;
 }
 
@@ -53,18 +53,18 @@ std::string direction_link(const control& node, const std::string& direction) {
     if (const auto* mapping = node.properties.Find("focus_mapping")) {
         if (mapping->IsObject()) {
             if (const auto* item = mapping->Find(direction); item && item->IsString())
-                return item->string;
+                return item->StringOrEmpty();
             if (const auto* item = mapping->Find("focus_change_" + direction); item && item->IsString())
-                return item->string;
+                return item->StringOrEmpty();
         } else if (mapping->IsArray()) {
-            for (std::size_t i = 0; i < std::min<std::size_t>(1024, mapping->array.size()); ++i) {
-                const auto& row = mapping->array[i];
+            for (std::size_t i = 0; i < std::min<std::size_t>(1024, mapping->ArrayOrEmpty().size()); ++i) {
+                const auto& row = mapping->ArrayOrEmpty()[i];
                 const auto* dir = row.Find("direction");
                 const auto* target = row.Find("focus_identifier");
                 if (!target)
                     target = row.Find("target");
                 if (dir && dir->StringOr("") == direction && target && target->IsString())
-                    return target->string;
+                    return target->StringOrEmpty();
             }
         }
     }

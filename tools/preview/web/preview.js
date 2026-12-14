@@ -1,6 +1,8 @@
 import createModule from './jsonui-preview.js';
 import { zipReader } from './zip.js';
 import { createEditor } from './editor.js';
+import { MinecraftFonts, fontKind } from './fonts.js';
+import { createMonacoEditor } from './monaco-editor.js';
 const $ = id => document.getElementById(id);
 const canvas = $('canvas');
 const surface = $('surface');
@@ -27,18 +29,22 @@ const bitmapCache = new Map();
 const pending = new Map();
 const downloads = new Map();
 const fontFaces = new Map();
+const fontPages = new Map();
+const minecraftFonts = new MinecraftFonts(requestFontPage);
+let fontFallbackTask;
+let fontGeneration = 0;
 let manifest, assetPaths = new Set(), roots = [], definitionRoots = [], definitions = [];
 let playing = true, dirty = true, selected = '', busy = false;
 let indexTask, fontTask;
 const localTextures = new Set();
-let lastTime = 0, frame = null, serial = 0, bitmapFont = null;
+let lastTime = 0, frame = null, serial = 0;
 let documentName = 'New document', sourceDirty = false, compileTimer = 0, compileError = '', runtimeError = '';
 let packDiagnostics = [], rendererFailures = 0, conduitAvailable = true;
 let pendingPixels = null;
 const remoteFailures = new Set();
 const packNames = new Map([['/demo', 'Example'], ['/vanilla', 'Vanilla'], ['/custom', 'Custom textures']]);
 const assetStatus = message => $('asset-state').textContent = message;
-const sourceEditor = createEditor({
+let sourceEditor = createEditor({
     textarea: $('source'),
     highlight: $('highlight'),
     lines: $('line-numbers'),
@@ -145,18 +151,29 @@ async function prepareAssets() {
         fontTask = (async () => {
             await ensureAssetIndex();
             const wanted = [...assetPaths].filter(path =>
-                /^font\/[^/]+\.(?:ttf|otf)$/i.test(path) ||
-                /^font\/(?:default8|ascii)\.png$/i.test(path) ||
+                /^(?:font|fonts|textures\/font)\/[^/]+\.(?:ttf|otf|woff2)$/i.test(path) ||
+                /^(?:font|textures\/font)\/(?:default8|ascii)\.png$/i.test(path) ||
                 path === 'texts/en_US.lang' || path === 'texts/en_GB.lang');
             const failed = await fetchVanillaFiles(wanted, (done, total) =>
                 assetStatus(`Loading fonts and text: ${done}/${total}`));
             call('refresh_language', null);
             await loadFonts();
-            assetStatus(failed ? 'Textures indexed; some fonts unavailable' : 'Minecraft textures ready · loaded as needed');
-            if (failed)
+            if (!minecraftFonts.ready) {
+                assetStatus('Downloading official Minecraft bitmap fonts...');
+                await downloadFonts().catch(error => {
+                    packDiagnostics.push(`Minecraft font download failed: ${error.message}`);
+                    updateDiagnostics();
+                });
+            }
+            assetStatus(minecraftFonts.ready ? 'Minecraft font ready · textures loaded as needed' :
+                'Minecraft font unavailable · import a font or retry');
+            if (failed || !minecraftFonts.ready)
                 fontTask = undefined;
-        })().catch(error => {
-            assetStatus('Offline · local textures and editor still work');
+        })().catch(async error => {
+            if (!minecraftFonts.ready)
+                await downloadFonts().catch(fontError => console.warn(fontError));
+            assetStatus(minecraftFonts.ready ? 'Minecraft font ready · asset index unavailable' :
+                'Minecraft assets unavailable · import a pack or retry');
             console.warn(error);
             fontTask = undefined;
         });
@@ -179,16 +196,22 @@ async function downloadVanilla() {
     }
 }
 
-function filterTextures() {
-    const query = $('texture-search').value.trim().toLowerCase();
-    const list = $('textures');
-    const previous = list.value;
+let textureNames = [];
+function textureReferences() {
     const references = new Set(localTextures);
     for (const path of assetPaths) {
         if (/^textures\/.*\.(png|tga)$/i.test(path))
             references.add(path.replace(/\.(png|tga)$/i, ''));
     }
-    const matches = [...references].filter(path => path.toLowerCase().includes(query)).sort();
+    textureNames = [...references].sort();
+    return textureNames;
+}
+
+function filterTextures() {
+    const query = $('texture-search').value.trim().toLowerCase();
+    const list = $('textures');
+    const previous = list.value;
+    const matches = textureReferences().filter(path => path.toLowerCase().includes(query)).sort();
     const shown = matches.slice(0, 2000);
     const fragment = document.createDocumentFragment();
     for (const path of shown) {
@@ -247,7 +270,7 @@ async function addPack(entries, name) {
         if (!entry.name.startsWith(prefix))
             continue;
         const relative = entry.name.slice(prefix.length);
-        if (!validRelative(relative) || !/^(ui|textures|font|texts)\//.test(relative) && relative !== 'manifest.json')
+        if (!validRelative(relative) || !/^(ui|textures|font|fonts|texts)\//.test(relative) && relative !== 'manifest.json')
             continue;
         if (entry.size > 32 * 1024 * 1024)
             continue;
@@ -526,73 +549,128 @@ function findAsset(name) {
     return null;
 }
 
+function fontAsset(names) {
+    for (const root of roots) {
+        for (const name of names) {
+            const path = `${root}/${name}`;
+            if (fs.analyzePath(path).exists)
+                return path;
+        }
+    }
+    return null;
+}
+
+async function requestFontPage(page) {
+    if (page > 255 || fontPages.has(page))
+        return;
+    const generation = fontGeneration;
+    const task = (async () => {
+        const suffix = page.toString(16).padStart(2, '0');
+        const paths = [`font/glyph_${suffix}.png`, `font/glyph_${suffix.toUpperCase()}.png`];
+        let path = fontAsset(paths);
+        if (!path && manifest) {
+            const remote = paths.find(name => assetPaths.has(name));
+            if (remote && await vanillaFile(remote))
+                path = fontAsset(paths);
+        }
+        const bitmap = path ? await image(path) : null;
+        if (generation !== fontGeneration)
+            return;
+        minecraftFonts.page(page, bitmap);
+        if (path)
+            invalidate();
+    })().catch(error => console.warn('Font page', page, error));
+    fontPages.set(page, task);
+}
+
 async function loadFonts() {
-    const files = [['MinecraftTen', 'font/MinecraftTen.ttf'], ['MinecraftSeven', 'font/MinecraftSeven.ttf'], ['MinecraftFive', 'font/MinecraftFive-Regular.ttf']];
-    for (const [family, name] of files) {
-        const path = findAsset(name);
-        if (!path || fontFaces.get(family) === path)
+    const files = [
+        [0, 'Mojangles', /^(mojangles|minecraft)\.(ttf|otf|woff2)$/i],
+        [1, 'MinecraftTen', /^minecraft[-_ ]?ten[^/]*\.(ttf|otf|woff2)$/i],
+        [2, 'MinecraftSeven', /^minecraft[-_ ]?seven[^/]*\.(ttf|otf|woff2)$/i],
+        [3, 'MinecraftFive', /^minecraft[-_ ]?five[^/]*\.(ttf|otf|woff2)$/i]
+    ];
+    for (const [kind, family, pattern] of files) {
+        let path;
+        for (const root of roots) {
+            for (const folder of ['font', 'fonts', 'textures/font']) {
+                const dir = `${root}/${folder}`;
+                if (!fs.analyzePath(dir).exists)
+                    continue;
+                const name = fs.readdir(dir).filter(name => pattern.test(name)).sort()[0];
+                if (name) {
+                    path = `${dir}/${name}`;
+                    break;
+                }
+            }
+            if (path)
+                break;
+        }
+        if (!path || fontFaces.get(kind)?.path === path)
             continue;
         try {
             const font = new FontFace(family, fs.readFile(path));
             await font.load();
+            if (fontFaces.has(kind))
+                document.fonts.delete(fontFaces.get(kind).font);
             document.fonts.add(font);
-            fontFaces.set(family, path);
-        }
-        catch (e) {
-            console.warn(e);
+            fontFaces.set(kind, { path, font });
+            minecraftFonts.faces.set(kind, family);
+        } catch (error) {
+            console.warn(error);
         }
     }
-    const path = findAsset('font/default8.png') || findAsset('font/ascii.png') || (fs.analyzePath('/font-cache/ascii.png').exists ? '/font-cache/ascii.png' : null);
-    bitmapFont = path ? await image(path) : null;
+    const path = fontAsset(['font/default8.png', 'textures/font/default8.png', 'font/ascii.png', 'textures/font/ascii.png']);
+    minecraftFonts.bedrock(path ? await image(path) : null);
+    ++fontGeneration;
+    fontPages.clear();
+    minecraftFonts.pages.clear();
     invalidate();
 }
+
 async function downloadFonts() {
-    status('Looking up official Minecraft client assets...');
-    const m = await (await cachedFetch('https://piston-meta.mojang.com/mc/game/version_manifest_v2.json')).json();
-    const latest = m.versions.find(v => v.id === m.latest.release);
-    const version = await (await cachedFetch(latest.url)).json();
-    const client = version.downloads.client;
-    if (client.size > 150 * 1024 * 1024)
-        throw Error('Client download exceeds limit');
-    status('Downloading client assets for fonts...');
-    const data = new Uint8Array(await (await cachedFetch(client.url)).arrayBuffer());
-    const digest = Array.from(new Uint8Array(await crypto.subtle.digest('SHA-1', data)), x => x.toString(16).padStart(2, '0')).join('');
-    if (digest !== client.sha1)
-        throw Error('Client download checksum mismatch');
-    const zip = zipReader(data);
-    for (const file of ['ascii.png', 'accented.png', 'nonlatin_european.png']) {
-        const name = `assets/minecraft/textures/font/${file}`;
-        if (zip.names.includes(name))
-            write(`/font-cache/${file}`, await zip.read(name));
-    }
-    const unicode = zip.names.find(n => n.includes('font/unifont_all_no_pua') && n.endsWith('.zip'));
-    if (unicode) {
-        const inner = zipReader(await zip.read(unicode));
-        const hex = inner.names.find(n => n.endsWith('.hex'));
-        if (hex)
-            write('/font-cache/unifont.hex', await inner.read(hex));
-    }
-    await loadFonts();
-    status('Minecraft font assets downloaded; using browser fallback for unsupported glyphs');
+    if (fontFallbackTask)
+        return fontFallbackTask;
+    fontFallbackTask = (async () => {
+        const manifest = await (await cachedFetch('https://piston-meta.mojang.com/mc/game/version_manifest_v2.json')).json();
+        const latest = manifest.versions.find(version => version.id === manifest.latest.release);
+        const version = await (await cachedFetch(latest.url)).json();
+        const client = version.downloads.client;
+        if (client.size > 150 * 1024 * 1024)
+            throw Error('Client download exceeds limit');
+        const data = new Uint8Array(await (await cachedFetch(client.url)).arrayBuffer());
+        const digest = Array.from(new Uint8Array(await crypto.subtle.digest('SHA-1', data)), byte =>
+            byte.toString(16).padStart(2, '0')).join('');
+        if (digest !== client.sha1)
+            throw Error('Client download checksum mismatch');
+        const zip = zipReader(data);
+        const providerPath = 'assets/minecraft/font/include/default.json';
+        if (!zip.names.includes(providerPath))
+            throw Error('Minecraft bitmap font definitions unavailable');
+        const providers = JSON.parse(new TextDecoder().decode(await zip.read(providerPath))).providers;
+        for (const provider of providers) {
+            if (provider.type !== 'bitmap' || !Array.isArray(provider.chars) ||
+                !/^minecraft:font\/[^/]+\.png$/.test(provider.file))
+                continue;
+            const name = `assets/minecraft/textures/${provider.file.slice('minecraft:'.length)}`;
+            if (!zip.names.includes(name))
+                continue;
+            const bitmap = await createImageBitmap(new Blob([await zip.read(name)], { type: 'image/png' }));
+            minecraftFonts.provider(bitmap, provider);
+        }
+        if (!minecraftFonts.ready)
+            throw Error('No usable Minecraft font glyphs were found');
+        invalidate();
+        assetStatus('Minecraft bitmap font ready · textures loaded as needed');
+    })().catch(error => {
+        fontFallbackTask = undefined;
+        throw error;
+    });
+    return fontFallbackTask;
 }
-function fontFamily(font) {
-    const families = [
-        'monospace',
-        'MinecraftTen, monospace',
-        'MinecraftSeven, monospace',
-        'MinecraftFive, monospace'
-    ];
-    return families[font] || 'monospace';
-}
-function bitmapEligible(text, font) {
-    return font === 0 && bitmapFont && /^[\x20-\x7e]*$/.test(text);
-}
-module.measureUiText = (text, scale, font) => {
-    if (bitmapEligible(text, font))
-        return text.length * 6 * scale;
-    ctx.font = `${(font === 1 ? 10 : 8) * scale}px ${fontFamily(font)}`;
-    return ctx.measureText(text).width;
-};
+
+module.measureUiText = (text, scale, font) => minecraftFonts.layout(ctx, text, scale, font, '#ffffff').width;
+module.uiLineHeight = (scale, font) => (font === 1 ? 11 : 9) * scale;
 
 function rgb(color) {
     const c = Array.isArray(color) ? color : [1, 1, 1, 1];
@@ -600,44 +678,28 @@ function rgb(color) {
 }
 
 function text(node) {
-    const p = node.properties, [x, y, w, h] = node.bounds;
-    const font = /ten/i.test(p.font_type) ? 1 : /seven/i.test(p.font_type) ? 2 : /five/i.test(p.font_type) ? 3 : 0;
-    const scale = (p.font_scale_factor || 1) * ({ small: .5, large: 2, extra_large: 4 }[p.font_size] || 1);
-    const lh = (font === 1 ? 11 : 9) * scale;
+    const p = node.properties;
+    const [x, y, w, h] = node.bounds;
+    const font = fontKind(p.font_type);
+    const scale = (p.font_scale_factor ?? 1) * ({ small: .5, large: 2, extra_large: 4 }[p.font_size] || 1);
+    const lh = module.uiLineHeight(scale, font);
+    const color = '#' + rgb(p.color).map(c => c.toString(16).padStart(2, '0')).join('');
     const lines = node.lines?.length ? node.lines : String(node.text || '').split('\n');
+    const state = { color, bold: false, italic: false, obfuscated: false };
     let top = y;
     if (p.text_vertical_alignment === 'center')
         top += (h - lh * lines.length) / 2;
     else if (p.text_vertical_alignment === 'bottom')
         top += h - lh * lines.length;
-    ctx.font = `${(font === 1 ? 10 : 8) * scale}px ${fontFamily(font)}`;
-    ctx.textBaseline = 'top';
-    ctx.fillStyle = `rgb(${rgb(p.color).join(',')})`;
-    for (let i = 0; i < lines.length; ++i) {
-        const line = lines[i];
-        const width = module.measureUiText(line, scale, font);
+    for (const line of lines) {
+        const layout = minecraftFonts.layout(ctx, line, scale, font, color, state);
         let left = x;
         if (p.text_alignment === 'center')
-            left += (w - width) / 2;
+            left += (w - layout.width) / 2;
         else if (p.text_alignment === 'right')
-            left += w - width;
-        if (bitmapEligible(line, font)) {
-            const gw = bitmapFont.width / 16, gh = bitmapFont.height / 16;
-            for (const char of line) {
-                const code = char.charCodeAt(0);
-                if (char !== ' ')
-                    ctx.drawImage(bitmapFont, (code % 16) * gw, Math.floor(code / 16) * gh, gw, gh, left, top + i * lh, 8 * scale, 8 * scale);
-                left += 6 * scale;
-            }
-        }
-        else {
-            if (p.shadow) {
-                ctx.fillStyle = '#222';
-                ctx.fillText(line, left + scale, top + i * lh + scale);
-                ctx.fillStyle = `rgb(${rgb(p.color).join(',')})`;
-            }
-            ctx.fillText(line, left, top + i * lh);
-        }
+            left += w - layout.width;
+        minecraftFonts.draw(ctx, layout, left, top, scale, font, p.shadow);
+        top += lh;
     }
 }
 const tintSurface = document.createElement('canvas');
@@ -798,6 +860,7 @@ function paint(scene, width, height, guiScale) {
     present(width, height);
     const count = `${scene.control_count ?? 0} controls · ${drawn} draws`;
     $('draw-count').textContent = placeholders ? `${count} · ${placeholders} guides` : count;
+    $('font-state').textContent = minecraftFonts.base.size ? 'Bedrock bitmap font' : minecraftFonts.fallback.size ? 'Minecraft bitmap fallback' : minecraftFonts.faces.has(0) ? 'Mojangles' : 'Font pending / fallback';
     const empty = $('empty');
     empty.hidden = drawn > 0 || placeholders > 0;
     if (!empty.hidden) {
@@ -985,6 +1048,27 @@ $('asset-retry').onclick = () => {
     invalidate();
     void prepareAssets();
 };
+$('font-files').onchange = event => run(async () => {
+    for (const file of event.target.files) {
+        if (!validRelative(file.name) || file.name.includes('/') || !/\.(ttf|otf|woff2|png)$/i.test(file.name))
+            continue;
+        if (file.size > 32 * 1024 * 1024)
+            throw Error(`Font ${file.name} exceeds 32 MiB`);
+        const destination = `/custom/font/${file.name}`;
+        write(destination, new Uint8Array(await file.arrayBuffer()));
+        bitmapCache.delete(destination);
+        for (const [kind, cached] of fontFaces) {
+            if (cached.path === destination) {
+                document.fonts.delete(cached.font);
+                fontFaces.delete(kind);
+                minecraftFonts.faces.delete(kind);
+            }
+        }
+    }
+    await loadFonts();
+    assetStatus(minecraftFonts.ready ? 'Minecraft font ready · local font assets loaded' : 'No usable font found');
+    event.target.value = '';
+});
 $('texture-files').onchange = event => run(async () => {
     await addTextures(event.target.files);
     event.target.value = '';
@@ -1120,3 +1204,26 @@ try {
     updateDiagnostics();
 }
 requestAnimationFrame(tick);
+
+void createMonacoEditor({
+    element: $('source-editor'),
+    value: () => sourceEditor.value,
+    cursor: $('cursor-position'),
+    onChange: () => {
+        sourceDirty = true;
+        scheduleCompile();
+    },
+    onRun: () => {
+        if (!busy)
+            compileDocument();
+    },
+    textures: () => textureNames,
+    definitions: () => definitions,
+    bindings: () => $('bindings').value
+}).then(next => {
+    sourceEditor = next;
+    $('editor-engine').textContent = 'Monaco';
+}).catch(error => {
+    $('editor-engine').textContent = 'Basic editor';
+    console.warn('Monaco unavailable; using the built-in editor', error);
+});

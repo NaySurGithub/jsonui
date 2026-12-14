@@ -83,7 +83,7 @@ int main() {
     jsonui::value val;
     std::string error;
     CHECK(jsonui::value::Parse("\xef\xbb\xbf{\"z\":1, /* comment */ \"a\":\"\\u2764\",}", val, error));
-    CHECK(val.object[0].first == "z" && val.object[1].first == "a");
+    CHECK(val.ObjectOrEmpty()[0].first == "z" && val.ObjectOrEmpty()[1].first == "a");
     CHECK(!jsonui::value::Parse("{\"a\":1} garbage", val, error));
     jsonui::context scratch;
     CHECK(scratch.definitions().empty());

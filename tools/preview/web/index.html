@@ -23,6 +23,7 @@
                 <h2>Assets</h2>
                 <p id="asset-state" class="muted" role="status">Preparing Minecraft textures and fonts...</p>
                 <button id="asset-retry">Reload Minecraft assets</button>
+                <label class="file-button">Add Minecraft fonts<input type="file" id="font-files" accept=".png,.ttf,.otf,.woff2" multiple></label>
                 <label class="file-button">Add custom textures<input type="file" id="texture-files" accept=".png,.tga,.json" multiple></label>
                 <details class="pack-options">
                     <summary>Optional resource packs</summary>
@@ -68,7 +69,7 @@
                     <textarea id="source" aria-label="JSON UI source" spellcheck="false" autocapitalize="off" autocomplete="off" wrap="off"></textarea>
                 </div>
             </div>
-            <div class="editor-footer"><span id="compile-state" role="status">Ready</span><span id="cursor-position" class="muted">Ln 1, Col 1</span></div>
+            <div class="editor-footer"><span id="compile-state" role="status">Ready</span><span id="editor-engine" class="muted">Loading Monaco...</span><span id="cursor-position" class="muted">Ln 1, Col 1</span></div>
         </section>
         <section class="preview-pane" aria-label="Rendered preview">
             <div class="pane-heading"><h2>Preview</h2><select id="entry" aria-label="Preview entry control"></select></div>
@@ -85,7 +86,7 @@
                 <div id="empty" class="empty-state" hidden></div>
                 <textarea id="text-input" class="input-proxy" tabindex="-1" aria-label="Preview text field" autocomplete="off" spellcheck="false"></textarea>
             </div>
-            <div class="render-footer"><span id="renderer">Starting renderer...</span><span id="draw-count" class="muted"></span></div>
+            <div class="render-footer"><span id="renderer">Starting renderer...</span><span id="font-state" class="muted"></span><span id="draw-count" class="muted"></span></div>
             <div class="inspector">
                 <div class="tabs" role="tablist" aria-label="Preview inspector">
                     <button role="tab" aria-selected="true" aria-controls="host-panel" id="tab-host" data-tab="host">Host data</button>

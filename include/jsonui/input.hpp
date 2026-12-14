@@ -65,12 +65,13 @@ class input_router {
     std::string hover_;
     std::unordered_map<std::string, std::string> remembered_;
 
+    enum class capture_kind { button, slider, scrollbar };
+
     struct capture {
         input_event event;
         float offset = 0;
         double last_value = 0;
-        bool slider = false;
-        bool scrollbar = false;
+        capture_kind kind = capture_kind::button;
     };
 
     std::unordered_map<int, capture> captures_;

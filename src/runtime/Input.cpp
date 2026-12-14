@@ -27,21 +27,21 @@ std::string property(const control& node, const char* name) {
 input_event event(const control& c, input_phase phase, int pointer = 0, float x = 0, float y = 0) {
     input_event result{phase, c.path, property(c, "button_id"), c.collection, c.index, pointer, x, y};
     if (const auto* mappings = c.properties.Find("button_mappings"); mappings && mappings->IsArray()) {
-        for (const auto& mapping : mappings->array) {
+        for (const auto& mapping : mappings->ArrayOrEmpty()) {
             const auto* from = mapping.Find("from_button_id");
             const auto* to = mapping.Find("to_button_id");
             const auto* type = mapping.Find("mapping_type");
             const auto* ignored = mapping.Find("ignored");
-            if (ignored && ignored->IsBool() && ignored->boolean)
+            if (ignored && ignored->IsBool() && ignored->BoolOr())
                 continue;
             if (!from || !to || !from->IsString() || !to->IsString())
                 continue;
             const auto kind = type ? type->StringOr("pressed") : "pressed";
-            if (from->string != "button.menu_select" && from->string != "button.menu_ok")
+            if (from->StringOrEmpty() != "button.menu_select" && from->StringOrEmpty() != "button.menu_ok")
                 continue;
             if ((phase == input_phase::press && kind == "pressed") ||
                 (phase == input_phase::activate && (kind == "pressed" || kind == "released"))) {
-                result.action = to->string;
+                result.action = to->StringOrEmpty();
                 break;
             }
         }
@@ -118,7 +118,7 @@ std::vector<input_event> input_router::drag(const frame& scene, capture& held, f
     const auto* c = lookup(scene, held.event.path);
     if (!c || !std::isfinite(x) || !std::isfinite(y))
         return {};
-    if (held.slider && c->type == "slider") {
+    if (held.kind == capture_kind::slider && c->type == "slider") {
         const auto steps = detail::slider_steps(c->properties, c->property_bag);
         const bool vertical = c->slider_vertical;
         const auto length = c->slider_end - c->slider_start;
@@ -133,7 +133,7 @@ std::vector<input_event> input_router::drag(const frame& scene, capture& held, f
         e.action = property(*c, "slider_track_button");
         return {std::move(e)};
     }
-    if (held.scrollbar && c->scroll_track.height > 0) {
+    if (held.kind == capture_kind::scrollbar && c->scroll_track.height > 0) {
         const auto* scroll = owner(scene, c, "scroll_view");
         const float travel = c->scroll_track.height - c->bounds.height;
         if (!scroll || travel <= 0 || c->scroll_max <= 0)
@@ -155,16 +155,17 @@ std::vector<input_event> input_router::press(const frame& scene, int pointer, fl
             append(events, focus(scene, c));
         capture held;
         held.event = event(*c, input_phase::press, pointer, x, y);
-        held.slider = c->type == "slider";
-        held.scrollbar = c->scroll_track.height > 0;
-        if (held.slider) {
+        held.kind = c->type == "slider"          ? capture_kind::slider
+                    : c->scroll_track.height > 0 ? capture_kind::scrollbar
+                                                 : capture_kind::button;
+        if (held.kind == capture_kind::slider) {
             held.last_value = detail::slider_value(c->property_bag);
             if (c->slider_thumb.contains(x, y)) {
                 const auto& thumb = c->slider_thumb;
                 held.offset = c->slider_vertical ? y - (thumb.y + thumb.height * .5f)
                                                  : x - (thumb.x + thumb.width * .5f);
             }
-        } else if (held.scrollbar) {
+        } else if (held.kind == capture_kind::scrollbar) {
             held.offset = c->bounds.contains(x, y) ? y - c->bounds.y : c->bounds.height * .5f;
             if (const auto* scroll = owner(scene, c, "scroll_view"))
                 held.last_value = scroll->scroll_offset;
@@ -186,7 +187,7 @@ std::vector<input_event> input_router::move(const frame& scene, int pointer, flo
         if (hovered) {
             events.push_back(event(*hovered, input_phase::hover_enter, pointer, x, y));
             const auto* select = hovered->properties.Find("slider_select_on_hover");
-            if (hovered->type == "slider" && select && select->IsBool() && select->boolean)
+            if (hovered->type == "slider" && select && select->IsBool() && select->BoolOr())
                 append(events, focus(scene, hovered));
         }
     }
@@ -215,7 +216,7 @@ std::vector<input_event> input_router::release(const frame& scene, int pointer, 
     }
     auto result = drag(scene, held, x, y);
     result.push_back(event(*c, input_phase::release, pointer, x, y));
-    if (!held.slider && !held.scrollbar) {
+    if (held.kind == capture_kind::button) {
         if (const auto* under = target(scene, x, y); under && under->path == c->path)
             result.push_back(event(*c, input_phase::activate, pointer, x, y));
     }

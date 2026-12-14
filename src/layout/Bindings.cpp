@@ -134,7 +134,7 @@ bool Evaluator::Lookup(const LNode& n, const std::string& name, const Vars* vars
         }
         if (const auto* value = n.src->props.Find(name.substr(1));
             value && !value->IsNull() &&
-            !(value->IsString() && !value->string.empty() && value->string[0] == '#')) {
+            !(value->IsString() && !value->StringOrEmpty().empty() && value->StringOrEmpty()[0] == '#')) {
             out = *value;
             return true;
         }
@@ -156,7 +156,7 @@ bool Evaluator::Lookup(const LNode& n, const std::string& name, const Vars* vars
 json::Value Evaluator::Resolve(const LNode& n, const json::Value& v, const Vars* vars) const {
     if (!v.IsString())
         return v;
-    const std::string& s = v.string;
+    const std::string& s = v.StringOrEmpty();
     if (s.empty())
         return v;
     if (s[0] == '#' || (s[0] == '$' && s.find_first_of(" ()") == std::string::npos)) {
@@ -186,7 +186,7 @@ void Evaluator::MaterializeDefaults(LNode& n, const Vars* vars) const {
     if (!defaults || !defaults->IsObject())
         return;
     std::vector<std::pair<std::string, json::Value>> resolved;
-    for (const auto& [name, declared] : defaults->object) {
+    for (const auto& [name, declared] : defaults->ObjectOrEmpty()) {
         if (!n.bag.Find(name)) {
             json::Value value;
             if (Lookup(n, name, vars, value))
@@ -245,7 +245,7 @@ void Evaluator::ApplyBindings(LNode& n, const std::vector<Collection>& collectio
                 } else if (const auto* v = n.src->props.Find("visible")) {
                     const auto resolved = Resolve(n, *v, vars);
                     visible = visible && (resolved.IsNull() || Truthy(resolved) ||
-                                          (resolved.IsString() && resolved.string.empty()));
+                                          (resolved.IsString() && resolved.StringOrEmpty().empty()));
                 }
             }
             AnimHost::BindingRec* rec = nullptr;
@@ -339,13 +339,13 @@ void Evaluator::ApplyBindings(LNode& n, const std::vector<Collection>& collectio
                 const json::Value* target = b.Find("target_property_name");
                 if (!expr || !expr->IsString() || !target || !target->IsString())
                     continue;
-                if (skip(target->string))
+                if (skip(target->StringOrEmpty()))
                     continue;
                 const LNode* source = &n;
                 if (const json::Value* sc = b.Find("source_control_name");
-                    sc && sc->IsString() && !sc->string.empty()) {
+                    sc && sc->IsString() && !sc->StringOrEmpty().empty()) {
 
-                    const std::string control = ControlName(sc->string);
+                    const std::string control = ControlName(sc->StringOrEmpty());
                     if (control != n.id) {
                         source = FindControl(
                             control,
@@ -353,21 +353,21 @@ void Evaluator::ApplyBindings(LNode& n, const std::vector<Collection>& collectio
                             b.Find("resolve_ancestor_scope") && Truthy(*b.Find("resolve_ancestor_scope")));
                         if (!source) {
 
-                            missing(target->string);
+                            missing(target->StringOrEmpty());
                             continue;
                         }
                     }
                 }
                 json::Value result;
-                std::string text = expr->string;
+                std::string text = expr->StringOrEmpty();
                 if (!IsExpression(text) && !text.empty() && text[0] == '#') {
                     if (!Lookup(*source, text, vars, result)) {
-                        missing(target->string);
+                        missing(target->StringOrEmpty());
                         continue;
                     }
                 } else if (!IsExpression(text) && !text.empty() && text[0] == '$') {
                     if (!Lookup(*source, text, vars, result)) {
-                        missing(target->string);
+                        missing(target->StringOrEmpty());
                         continue;
                     }
                 } else {
@@ -379,25 +379,25 @@ void Evaluator::ApplyBindings(LNode& n, const std::vector<Collection>& collectio
                         return Lookup(*source, name, vars, out);
                     };
                     if (!EvalExpression(text, env, result)) {
-                        missing(target->string);
+                        missing(target->StringOrEmpty());
                         continue;
                     }
                 }
 
-                if (result.IsString() && result.string.size() > 1 && result.string[0] == '#' &&
-                    result.string != target->string)
-                    if (const json::Value* named = n.bag.Find(result.string))
+                if (result.IsString() && result.StringOrEmpty().size() > 1 &&
+                    result.StringOrEmpty()[0] == '#' && result.StringOrEmpty() != target->StringOrEmpty())
+                    if (const json::Value* named = n.bag.Find(result.StringOrEmpty()))
                         result = *named;
-                apply(target->string, std::move(result));
+                apply(target->StringOrEmpty(), std::move(result));
                 continue;
             }
             const json::Value* nameJson = b.Find("binding_name");
             if (!nameJson || !nameJson->IsString())
                 continue;
-            const std::string name = nameJson->string;
+            const std::string name = nameJson->StringOrEmpty();
             std::string target = name;
             if (const json::Value* o = b.Find("binding_name_override"); o && o->IsString())
-                target = o->string;
+                target = o->StringOrEmpty();
             if (skip(target))
                 continue;
             json::Value value;
@@ -407,7 +407,7 @@ void Evaluator::ApplyBindings(LNode& n, const std::vector<Collection>& collectio
             std::string rowCollection;
             if (type == "collection") {
                 const json::Value* c = b.Find("binding_collection_name");
-                rowCollection = c && c->IsString() ? c->string : std::string();
+                rowCollection = c && c->IsString() ? c->StringOrEmpty() : std::string();
                 for (size_t i = collections.size(); i-- > 0;)
                     if (collections[i].name == rowCollection) {
                         row = collections[i].index;
@@ -427,14 +427,15 @@ void Evaluator::ApplyBindings(LNode& n, const std::vector<Collection>& collectio
                 };
                 have = EvalExpression(name, env, value);
 
-                if (have && value.IsString() && value.string.size() > 1 && value.string[0] == '#') {
-                    const std::string named = value.string;
+                if (have && value.IsString() && value.StringOrEmpty().size() > 1 &&
+                    value.StringOrEmpty()[0] == '#') {
+                    const std::string named = value.StringOrEmpty();
                     have = row >= 0 ? data.CollectionValue(rowCollection, row, named, value)
                                     : data.Global(named, value);
                 }
             } else if (type == "collection") {
                 const json::Value* c = b.Find("binding_collection_name");
-                const std::string collection = c && c->IsString() ? c->string : std::string();
+                const std::string collection = c && c->IsString() ? c->StringOrEmpty() : std::string();
                 for (size_t i = collections.size(); i-- > 0;)
                     if (collections[i].name == collection) {
                         have = data.CollectionValue(collection, collections[i].index, name, value);
@@ -454,9 +455,9 @@ void Evaluator::ApplyBindings(LNode& n, const std::vector<Collection>& collectio
 json::Value Evaluator::ResolveValue(const LNode& n, const json::Value& v, const Vars* vars) const {
     if (v.IsArray()) {
         auto out = json::Value::MakeArray();
-        out.array.reserve(v.array.size());
-        for (const auto& element : v.array)
-            out.array.push_back(ResolveValue(n, element, vars));
+        out.As<json::Value::Array>().reserve(v.ArrayOrEmpty().size());
+        for (const auto& element : v.ArrayOrEmpty())
+            out.Push(ResolveValue(n, element, vars));
         return out;
     }
     return Resolve(n, v, vars);
@@ -464,9 +465,10 @@ json::Value Evaluator::ResolveValue(const LNode& n, const json::Value& v, const 
 
 bool Evaluator::Dynamic(const json::Value& v) {
     if (v.IsString())
-        return !v.string.empty() && (v.string[0] == '#' || v.string[0] == '$' || IsExpression(v.string));
+        return !v.StringOrEmpty().empty() && (v.StringOrEmpty()[0] == '#' || v.StringOrEmpty()[0] == '$' ||
+                                              IsExpression(v.StringOrEmpty()));
     if (v.IsArray())
-        return std::ranges::any_of(v.array, [](const auto& e) {
+        return std::ranges::any_of(v.ArrayOrEmpty(), [](const auto& e) {
             return Dynamic(e);
         });
     return false;
@@ -474,8 +476,8 @@ bool Evaluator::Dynamic(const json::Value& v) {
 
 void Evaluator::ResolveProps(LNode& n, const Vars* vars, bool dynamicOnly) {
     if (!dynamicOnly)
-        n.p.object.reserve(n.src->props.object.size());
-    for (const auto& [key, v] : n.src->props.object) {
+        n.p.As<json::Value::Object>().reserve(n.src->props.ObjectOrEmpty().size());
+    for (const auto& [key, v] : n.src->props.ObjectOrEmpty()) {
         if (key == "controls" || key == "bindings")
             continue;
 
@@ -486,17 +488,18 @@ void Evaluator::ResolveProps(LNode& n, const Vars* vars, bool dynamicOnly) {
         if (dynamicOnly)
             n.p.Set(key, std::move(resolved));
         else
-            n.p.object.emplace_back(key, std::move(resolved));
+            n.p.As<json::Value::Object>().emplace_back(key, std::move(resolved));
     }
 
-    for (const auto& [key, value] : n.bag.object) {
+    for (const auto& [key, value] : n.bag.ObjectOrEmpty()) {
         if (key.size() < 2 || key[0] != '#' || value.IsNull())
             continue;
         const std::string prop = key.substr(1);
 
         if (prop == "text") {
             const auto* declared = n.src->props.Find("text");
-            if (declared && declared->IsString() && declared->string != "#text" && Dynamic(*declared))
+            if (declared && declared->IsString() && declared->StringOrEmpty() != "#text" &&
+                Dynamic(*declared))
                 continue;
         }
         if (prop == "texture" || prop == "texture_file_system" || prop == "uv" || prop == "uv_size" ||
@@ -518,18 +521,18 @@ void Evaluator::ResolveProps(LNode& n, const Vars* vars, bool dynamicOnly) {
 
 std::string Evaluator::ResolveText(LNode& n, const Vars* vars) {
     if (const auto* display = n.bag.Find("#edit_display_text"); display && display->IsString())
-        return display->string;
+        return display->StringOrEmpty();
     const json::Value* t = n.p.Find("text");
     std::string text;
     if (t && t->IsString())
-        text = t->string;
+        text = t->StringOrEmpty();
     else if (t && t->IsNumber())
         text = t->Dump();
     if (!t || t->IsNull()) {
         json::Value b;
 
         if (Lookup(n, "#text", vars, b))
-            text = b.IsString() ? b.string : (b.IsNull() ? std::string() : b.Dump());
+            text = b.IsString() ? b.StringOrEmpty() : (b.IsNull() ? std::string() : b.Dump());
     }
     if (n.Bool("localize", true) && services.localize && !text.empty() && !text.contains(' ') &&
         text.contains('.'))

@@ -1,8 +1,10 @@
 #pragma once
+
 #include <cstdint>
 #include <string>
 #include <string_view>
 #include <utility>
+#include <variant>
 #include <vector>
 
 namespace jsonui::json {
@@ -10,64 +12,109 @@ class Value {
   public:
     enum class Type : uint8_t { Null, Bool, Number, String, Array, Object };
 
+    using Array = std::vector<Value>;
+    using Object = std::vector<std::pair<std::string, Value>>;
+
     Value() = default;
 
-    explicit Value(bool v) : type(Type::Bool), boolean(v) {
+    explicit Value(bool v) : storage_(v) {
     }
 
-    explicit Value(double v) : type(Type::Number), number(v) {
+    explicit Value(double v) : storage_(v) {
     }
 
-    explicit Value(int v) : type(Type::Number), number(v) {
+    explicit Value(int v) : storage_(static_cast<double>(v)) {
     }
 
-    explicit Value(std::string v) : type(Type::String), string(std::move(v)) {
+    explicit Value(std::string v) : storage_(std::move(v)) {
     }
 
-    explicit Value(const char* v) : type(Type::String), string(v) {
+    explicit Value(const char* v) : storage_(std::string(v)) {
+    }
+
+    explicit Value(Array v) : storage_(std::move(v)) {
+    }
+
+    explicit Value(Object v) : storage_(std::move(v)) {
     }
 
     static Value MakeArray() {
-        Value j;
-        j.type = Type::Array;
-        return j;
+        return Value(Array{});
     }
 
     static Value MakeObject() {
-        Value j;
-        j.type = Type::Object;
-        return j;
+        return Value(Object{});
     }
 
-    Type type = Type::Null;
-    bool boolean = false;
-    double number = 0;
-    std::string string;
-    std::vector<Value> array;
-    std::vector<std::pair<std::string, Value>> object;
-
-    bool IsNull() const {
-        return type == Type::Null;
+    Type GetType() const noexcept {
+        return storage_.valueless_by_exception() ? Type::Null : static_cast<Type>(storage_.index());
     }
 
-    bool IsBool() const {
-        return type == Type::Bool;
+    bool IsNull() const noexcept {
+        return GetType() == Type::Null;
     }
 
-    bool IsNumber() const {
-        return type == Type::Number;
+    bool IsBool() const noexcept {
+        return std::holds_alternative<bool>(storage_);
     }
 
-    bool IsString() const {
-        return type == Type::String;
+    bool IsNumber() const noexcept {
+        return std::holds_alternative<double>(storage_);
     }
 
-    bool IsArray() const {
-        return type == Type::Array;
+    bool IsString() const noexcept {
+        return std::holds_alternative<std::string>(storage_);
     }
 
-    bool IsObject() const {
-        return type == Type::Object;
+    bool IsArray() const noexcept {
+        return std::holds_alternative<Array>(storage_);
+    }
+
+    bool IsObject() const noexcept {
+        return std::holds_alternative<Object>(storage_);
+    }
+
+    template <class T> const T* GetIf() const noexcept {
+        return std::get_if<T>(&storage_);
+    }
+
+    template <class T> T* GetIf() noexcept {
+        return std::get_if<T>(&storage_);
+    }
+
+    template <class T> const T& As() const& {
+        return std::get<T>(storage_);
+    }
+
+    template <class T> T& As() & {
+        return std::get<T>(storage_);
+    }
+
+    const std::string& StringOrEmpty() const noexcept {
+        return OrEmpty<std::string>();
+    }
+
+    const Array& ArrayOrEmpty() const noexcept {
+        return OrEmpty<Array>();
+    }
+
+    const Object& ObjectOrEmpty() const noexcept {
+        return OrEmpty<Object>();
+    }
+
+    double NumberOr(double fallback = 0) const noexcept {
+        const auto* v = GetIf<double>();
+        return v ? *v : fallback;
+    }
+
+    bool BoolOr(bool fallback = false) const noexcept {
+        const auto* v = GetIf<bool>();
+        return v ? *v : fallback;
+    }
+
+    std::string StringOr(const std::string& fallback) const {
+        const auto* v = GetIf<std::string>();
+        return v ? *v : fallback;
     }
 
     const Value* Find(std::string_view key) const;
@@ -79,24 +126,23 @@ class Value {
 
     Value& Set(std::string_view key, Value value);
     bool Erase(std::string_view key);
+    void Push(Value value);
 
-    void Push(Value value) {
-        array.push_back(std::move(value));
-    }
-
-    double NumberOr(double fallback) const {
-        return type == Type::Number ? number : fallback;
-    }
-
-    bool BoolOr(bool fallback) const {
-        return type == Type::Bool ? boolean : fallback;
-    }
-
-    std::string StringOr(const std::string& fallback) const {
-        return type == Type::String ? string : fallback;
-    }
+    bool operator==(const Value& other) const;
+    bool Equivalent(const Value& other) const;
 
     static bool Parse(std::string_view text, Value& out, std::string& error);
     std::string Dump(int indent = -1) const;
+
+  private:
+    using Storage = std::variant<std::monostate, bool, double, std::string, Array, Object>;
+    Storage storage_;
+
+    template <class T> const T& OrEmpty() const noexcept {
+        if (const auto* v = GetIf<T>())
+            return *v;
+        static const T empty;
+        return empty;
+    }
 };
 }

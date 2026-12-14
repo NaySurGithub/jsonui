@@ -85,14 +85,15 @@ std::unique_ptr<LNode> Evaluator::Instantiate(const Node& node,
 
     std::vector<Collection> scoped = outerCollections;
     if (const json::Value* cn = node.props.Find("collection_name");
-        cn && cn->IsString() && !cn->string.empty() && node.type != "grid") {
-        if (scoped.empty() || scoped.back().name != cn->string)
-            scoped.push_back(Row(cn->string, data.CollectionSize(cn->string) == 1 ? 0 : -1));
+        cn && cn->IsString() && !cn->StringOrEmpty().empty() && node.type != "grid") {
+        if (scoped.empty() || scoped.back().name != cn->StringOrEmpty())
+            scoped.push_back(
+                Row(cn->StringOrEmpty(), data.CollectionSize(cn->StringOrEmpty()) == 1 ? 0 : -1));
     }
     if (const json::Value* ci = node.props.Find("collection_index"); ci && ci->IsNumber()) {
         std::string collection;
         if (const auto* cn = node.props.Find("collection_name"); cn && cn->IsString())
-            collection = cn->string;
+            collection = cn->StringOrEmpty();
         if (collection.empty())
             for (const auto& binding : node.bindings) {
                 const auto* type = binding.Find("binding_type");
@@ -101,11 +102,11 @@ std::unique_ptr<LNode> Evaluator::Instantiate(const Node& node,
                     (type->StringOr("") == "collection_details" ||
                      (scoped.empty() && type->StringOr("") == "collection")) &&
                     name && name->IsString()) {
-                    collection = name->string;
+                    collection = name->StringOrEmpty();
                     break;
                 }
             }
-        const int index = static_cast<int>(std::clamp(ci->number, -1.0, 1048576.0));
+        const int index = static_cast<int>(std::clamp(ci->NumberOr(), -1.0, 1048576.0));
         auto found = std::find_if(scoped.rbegin(), scoped.rend(), [&](const Collection& c) {
             return collection.empty() || c.name == collection;
         });
@@ -156,7 +157,7 @@ std::unique_ptr<LNode> Evaluator::Instantiate(const Node& node,
             const auto* requiresValue = condition.Find("requires");
             if (requiresValue && !Truthy(ResolveValue(*n, *requiresValue, &*instanceVars)))
                 continue;
-            for (const auto& [key, value] : condition.object) {
+            for (const auto& [key, value] : condition.ObjectOrEmpty()) {
                 if (!key.starts_with('$'))
                     continue;
                 const auto split = key.find('|');
@@ -174,8 +175,9 @@ std::unique_ptr<LNode> Evaluator::Instantiate(const Node& node,
         if (!b.IsObject() || !b.Find("binding_type") || b.Find("binding_type")->StringOr("") != "view")
             continue;
         const json::Value* sc = b.Find("source_control_name");
-        if (sc && sc->IsString() && !sc->string.empty() && ControlName(sc->string) != n->id &&
-            !FindControl(ControlName(sc->string),
+        if (sc && sc->IsString() && !sc->StringOrEmpty().empty() &&
+            ControlName(sc->StringOrEmpty()) != n->id &&
+            !FindControl(ControlName(sc->StringOrEmpty()),
                          b.Find("resolve_sibling_scope") && Truthy(*b.Find("resolve_sibling_scope")),
                          b.Find("resolve_ancestor_scope") && Truthy(*b.Find("resolve_ancestor_scope"))))
             deferredView = true;
@@ -215,14 +217,14 @@ std::unique_ptr<LNode> Evaluator::Instantiate(const Node& node,
 
     bool visible = true;
     if (const json::Value* v = n->p.Find("visible"))
-        visible = Truthy(*v) || (v->IsString() && v->string.empty());
+        visible = Truthy(*v) || (v->IsString() && v->StringOrEmpty().empty());
 
     if (const json::Value* v = n->bag.Find("#visible"))
         visible = Truthy(*v);
 
     if (artwork && !n->bag.Find("#visible")) {
         const auto* declared = node.props.Find("visible");
-        if (declared && declared->IsBool() && !declared->boolean)
+        if (declared && declared->IsBool() && !declared->BoolOr())
             visible = true;
     }
     n->visible = visible;
@@ -239,25 +241,27 @@ std::unique_ptr<LNode> Evaluator::Instantiate(const Node& node,
     float alpha = 1.0f;
     if (const json::Value* a = n->p.Find("alpha")) {
         if (a->IsNumber())
-            alpha = static_cast<float>(a->number);
-        else if (a->IsString() && !a->string.empty() && a->string[0] == '@') {
-            const auto override =
-                services.alphaOverride ? services.alphaOverride(a->string, n->instanceKey) : std::nullopt;
+            alpha = static_cast<float>(a->NumberOr());
+        else if (a->IsString() && !a->StringOrEmpty().empty() && a->StringOrEmpty()[0] == '@') {
+            const auto override = services.alphaOverride
+                                      ? services.alphaOverride(a->StringOrEmpty(), n->instanceKey)
+                                      : std::nullopt;
             if (override) {
                 alpha = *override;
             } else if (visible && parentVisible && services.anim && services.animDef) {
                 std::unordered_map<std::string, json::Value> out;
-                RunAnimation(a->string, n->src->ns, AnimKey(*n) + "|" + a->string, n.get(), out, vars);
+                RunAnimation(a->StringOrEmpty(), n->src->ns, AnimKey(*n) + "|" + a->StringOrEmpty(), n.get(),
+                             out, vars);
                 const auto it = out.find("alpha");
-                alpha =
-                    it != out.end() && it->second.IsNumber() ? static_cast<float>(it->second.number) : 1.0f;
+                alpha = it != out.end() && it->second.IsNumber() ? static_cast<float>(it->second.NumberOr())
+                                                                 : 1.0f;
             } else {
-                alpha = AnimatedAlpha(a->string, n->instanceKey);
+                alpha = AnimatedAlpha(a->StringOrEmpty(), n->instanceKey);
             }
         }
     }
     if (const json::Value* a = n->bag.Find("#alpha"); a && a->IsNumber())
-        alpha = static_cast<float>(a->number);
+        alpha = static_cast<float>(a->NumberOr());
     alpha = std::clamp(alpha, 0.0f, 1.0f);
     n->alpha = inheritedAlpha * alpha;
     const bool propagate = n->Bool("propagate_alpha", false) ||
@@ -268,7 +272,7 @@ std::unique_ptr<LNode> Evaluator::Instantiate(const Node& node,
         n->text = ResolveText(*n, vars);
     } else if (n->type == "edit_box") {
         if (const auto* field = n->bag.Find("#property_field"); field && field->IsString())
-            n->text = field->string;
+            n->text = field->StringOrEmpty();
     }
 
     auto addKid = [&](std::unique_ptr<LNode> kid) {
@@ -327,12 +331,12 @@ std::unique_ptr<LNode> Evaluator::Instantiate(const Node& node,
             n->text = ResolveText(*n, vars);
         bool nowVisible = true;
         if (const json::Value* v = n->p.Find("visible"))
-            nowVisible = Truthy(*v) || (v->IsString() && v->string.empty());
+            nowVisible = Truthy(*v) || (v->IsString() && v->StringOrEmpty().empty());
         if (const json::Value* v = n->bag.Find("#visible"))
             nowVisible = Truthy(*v);
         if (artwork && !n->bag.Find("#visible")) {
             const auto* declared = node.props.Find("visible");
-            if (declared && declared->IsBool() && !declared->boolean)
+            if (declared && declared->IsBool() && !declared->BoolOr())
                 nowVisible = true;
         }
         n->visible = nowVisible;
@@ -377,12 +381,12 @@ std::unique_ptr<LNode> Evaluator::Instantiate(const Node& node,
         const json::Value* f = n->p.Find("factory");
         if (f && f->IsObject()) {
             if (const json::Value* fn = f->Find("name"); fn && fn->IsString())
-                name = fn->string;
+                name = fn->StringOrEmpty();
             if (const auto* max = f->Find("max_children_size"); max && max->IsNumber())
-                limit = static_cast<int>(std::clamp(max->number, 0.0, 16384.0));
+                limit = static_cast<int>(std::clamp(max->NumberOr(), 0.0, 16384.0));
         }
         if (const auto* max = n->p.Find("max_children_size"); max && max->IsNumber())
-            limit = std::min(limit, static_cast<int>(std::clamp(max->number, 0.0, 16384.0)));
+            limit = std::min(limit, static_cast<int>(std::clamp(max->NumberOr(), 0.0, 16384.0)));
         const auto compile = [&](const FactoryControl& entry) -> std::shared_ptr<Node> {
             if (entry.second)
                 return entry.second;
@@ -395,7 +399,8 @@ std::unique_ptr<LNode> Evaluator::Instantiate(const Node& node,
         if (const json::Value* count = n->bag.Find("#collection_length");
             count && count->IsNumber() && node.factoryControls.size() == 1) {
             const std::string c = n->Str("collection_name");
-            const int total = static_cast<int>(std::clamp(count->number, 0.0, static_cast<double>(limit)));
+            const int total =
+                static_cast<int>(std::clamp(count->NumberOr(), 0.0, static_cast<double>(limit)));
             expanded = true;
             for (int i = 0; i < total; i++) {
                 std::vector<Collection> inner = collections;
@@ -421,12 +426,12 @@ std::unique_ptr<LNode> Evaluator::Instantiate(const Node& node,
         if (const json::Value* ids = n->bag.Find("#collection_length"); ids && ids->IsArray()) {
             expanded = true;
             int index = 0;
-            for (const json::Value& id : ids->array) {
+            for (const json::Value& id : ids->ArrayOrEmpty()) {
                 if (generated >= limit)
                     break;
                 if (id.IsString())
                     for (const auto& entry : node.factoryControls)
-                        if (entry.first == id.string) {
+                        if (entry.first == id.StringOrEmpty()) {
                             std::vector<Collection> inner = collections;
                             if (const std::string c = n->Str("collection_name"); !c.empty())
                                 inner.push_back(Row(c, index));
@@ -436,8 +441,8 @@ std::unique_ptr<LNode> Evaluator::Instantiate(const Node& node,
                             const auto identity = inner.empty() || inner.back().identity.empty()
                                                       ? std::to_string(index)
                                                       : "id:" + inner.back().identity;
-                            const auto scope =
-                                GeneratedKey(generatedScope, "selector", name, id.string + ":" + identity);
+                            const auto scope = GeneratedKey(generatedScope, "selector", name,
+                                                            id.StringOrEmpty() + ":" + identity);
                             auto kid =
                                 Instantiate(*tmpl, inner, vars, n->layer, n->descendantAlpha, n->enabled,
                                             parentVisible && n->visible, nullptr, false, scope);
