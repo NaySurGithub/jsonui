@@ -395,6 +395,8 @@ const Vars& UiLibrary::GlobalVariables() {
                         globals[name] = member.second;
                 }
         }
+        if (globalsObserver)
+            globalsObserver(globals);
     }
     return globals;
 }
@@ -410,6 +412,8 @@ void UiLibrary::LoadNamespace(const std::string& nsName, Namespace& ns) {
             if (member.first == "namespace" || !member.second.IsObject())
                 continue;
             const std::string name = SplitName(member.first);
+            if (definitionFilter && !definitionFilter(nsName, file.rel, name))
+                continue;
             if (name.contains('/')) {
                 const size_t slash = name.find('/');
                 auto& list = ns.nested[name.substr(0, slash)];

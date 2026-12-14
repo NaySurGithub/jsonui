@@ -141,6 +141,7 @@ struct AnimHost {
 };
 
 struct UiServices {
+    bool hostWidgetPresentation = false;
     float scrollOffset = 0;
     const std::unordered_map<std::string, float>* scrollOffsets = nullptr;
 

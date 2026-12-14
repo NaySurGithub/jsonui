@@ -1,11 +1,11 @@
-cmake_minimum_required(VERSION 3.31)
+cmake_minimum_required(VERSION 3.28)
 project(jsonui VERSION 0.1.0 LANGUAGES CXX)
 set(CMAKE_CXX_SCAN_FOR_MODULES OFF)
 option(JSONUI_REFERENCE_PARSER "Use legacy Perlin parser for offline differential tests only" OFF)
 option(JSONUI_BUILD_TESTS "Build headless conformance tests" ${PROJECT_IS_TOP_LEVEL})
 option(JSONUI_BUILD_TOOLS "Build pack inspection tool" ${PROJECT_IS_TOP_LEVEL})
 set(JSONUI_GLAZE_SOURCE_DIR "" CACHE PATH "Optional local Glaze checkout")
-add_library(jsonui STATIC 
+add_library(jsonui STATIC
     src/json/Value.cpp
     src/api/Context.cpp
     src/compiler/Controls.cpp
@@ -27,6 +27,7 @@ add_library(jsonui STATIC
     src/layout/Sliders.cpp)
 add_library(jsonui::jsonui ALIAS jsonui)
 target_compile_features(jsonui PUBLIC cxx_std_23)
+set_target_properties(jsonui PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_include_directories(jsonui PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>)
 if(MSVC)
     target_compile_options(jsonui PRIVATE /utf-8 /bigobj)

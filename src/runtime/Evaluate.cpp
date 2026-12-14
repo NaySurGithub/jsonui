@@ -562,14 +562,16 @@ std::unique_ptr<LNode> EvaluateTree(const Node& root, const UiData& data, const 
             if (rec.transitionEvent == "screen.exit_pop" && !visible.contains(rec.ownerKey))
                 rec.transitionUntil = host->now;
     }
-    layout::ApplyWidgetVisuals(*tree);
+    if (!services.hostWidgetPresentation)
+        layout::ApplyWidgetVisuals(*tree);
     evaluator.Measure(*tree, guiW, guiH, layout::kUnknown, layout::kUnknown, layout::kUnknown,
                       layout::kUnknown, true);
     tree->w = guiW;
     tree->h = guiH;
     evaluator.Place(*tree, 0, 0);
     evaluator.FitScrollbars(*tree);
-    evaluator.FitSliders(*tree);
+    if (!services.hostWidgetPresentation)
+        evaluator.FitSliders(*tree);
     return tree;
 }
 }

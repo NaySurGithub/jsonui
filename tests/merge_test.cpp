@@ -52,5 +52,19 @@ int main() {
     auto* buttons = def->json->Find("button_mappings");
     CHECK(buttons && buttons->array.size() == 1);
     CHECK(buttons->array[0].Find("from_button_id")->string == "button.slot1");
-    std::cout << "Legacy and modern modification selectors passed\n";
+    std::ofstream(dir / "base/_global_variables.json") << R"({"$host_value":42})";
+    jsonui::engine::UiLibrary hosted;
+    hosted.SetRoots({(dir / "overlay").string(), (dir / "base").string()});
+    bool notified = false;
+    hosted.SetGlobalsObserver([&](const auto& globals) {
+        notified = globals.at("$host_value").NumberOr(0) == 42;
+    });
+    hosted.SetDefinitionFilter([](std::string_view, std::string_view, std::string_view name) {
+        return name != "panel";
+    });
+    CHECK(hosted.Scan());
+    hosted.GlobalVariables();
+    CHECK(notified);
+    CHECK(!hosted.Find("demo", "panel"));
+    std::cout << "Legacy and modern modification selectors and host hooks passed\n";
 }

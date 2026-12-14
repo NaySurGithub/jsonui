@@ -2,8 +2,10 @@
 #include "jsonui/value.hpp"
 
 #include <deque>
+#include <functional>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -28,6 +30,17 @@ class UiLibrary {
     const std::unordered_map<std::string, std::vector<std::pair<std::string, const json::Value*>>>*
     Nested(const std::string& ns);
     const Vars& GlobalVariables();
+
+    using DefinitionFilter = std::function<bool(std::string_view, std::string_view, std::string_view)>;
+    using GlobalsObserver = std::function<void(const Vars&)>;
+
+    void SetDefinitionFilter(DefinitionFilter filter) {
+        definitionFilter = std::move(filter);
+    }
+
+    void SetGlobalsObserver(GlobalsObserver observer) {
+        globalsObserver = std::move(observer);
+    }
 
     void SetPackRoots(std::vector<std::string> roots);
     std::vector<std::string> References();
@@ -82,6 +95,8 @@ class UiLibrary {
     Vars globals;
     bool globalsLoaded = false;
     bool packRoots = false;
+    DefinitionFilter definitionFilter;
+    GlobalsObserver globalsObserver;
     std::string globalsPath;
     std::vector<std::string> problems;
     std::vector<std::string> watched;

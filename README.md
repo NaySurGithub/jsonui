@@ -4,7 +4,7 @@ An embeddable C++ library for Minecraft Bedrock JSON UI. Load resource packs, in
 
 ## Build
 
-Requires CMake 3.31+, a C++23 compiler, and [Glaze](https://github.com/stephenberry/glaze). CMake fetches Glaze automatically, or accepts a local checkout through `JSONUI_GLAZE_SOURCE_DIR`.
+Requires CMake 3.28+ (3.31+ for the standalone Glaze build), a C++23 compiler, and [Glaze](https://github.com/stephenberry/glaze). CMake fetches Glaze automatically, or accepts a local checkout through `JSONUI_GLAZE_SOURCE_DIR`.
 
 ```sh
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
@@ -45,7 +45,7 @@ Supply the bindings and custom renderers expected by the selected resource pack.
 ./build/jsonui-inspect examples/demo demo.widgets 320 180
 ```
 
-The browser preview uses Conduit and Emscripten. Enable GitHub Pages with GitHub Actions as its source, then run the web preview workflow. It supports a local resource-pack directory and on-demand vanilla resource and font downloads. Set `JSONUI_CONDUIT_REF` to pin the Conduit revision.
+The browser preview uses Conduit and Emscripten. In repository Settings > Pages, select GitHub Actions as the publishing source, then run the web preview workflow. Pages must be enabled by a repository administrator before deployment. It supports a local resource-pack directory and on-demand vanilla resource and font downloads. Set `JSONUI_CONDUIT_REF` to pin the Conduit revision.
 
 ```sh
 emcmake cmake -S . -B build-web -G Ninja -DCMAKE_BUILD_TYPE=Release \
