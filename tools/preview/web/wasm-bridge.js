@@ -39,3 +39,24 @@ export function createWasmBridge(module, onFatal = () => {}) {
         }
     };
 }
+
+// The CPU renderer owns the framebuffer. Emscripten refreshes the exported
+// HEAPU8 after memory growth; never retain the view or return a live subarray.
+export function createFrameReader(module) {
+    const heapView = () => {
+        const heap = module?.HEAPU8;
+        if (!(heap instanceof Uint8Array) || heap.byteLength === 0)
+            throw Error('WebAssembly framebuffer requires the HEAPU8 runtime export; rebuild and deploy matching preview JS and WASM files.');
+        return heap;
+    };
+    heapView();
+    return (ptr, size) => {
+        const heap = heapView();
+        if (!Number.isSafeInteger(ptr) || ptr <= 0 || !Number.isSafeInteger(size) ||
+            size <= 0 || ptr > heap.byteLength || size > heap.byteLength - ptr)
+            throw Error(`WebAssembly framebuffer range is invalid (${ptr}, ${size}, heap ${heap.byteLength}).`);
+        // ImageData must own a stable copy even if a subsequent native call
+        // reallocates the framebuffer or grows WebAssembly.Memory.
+        return new Uint8ClampedArray(heap.subarray(ptr, ptr + size));
+    };
+}

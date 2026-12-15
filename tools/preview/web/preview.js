@@ -4,7 +4,7 @@ import { bedrockSheetIndex } from './fonts.js';
 import { createMonacoEditor } from './monaco-editor.js';
 import { packEntries, validRelative, previewRaster, caseIndex, casePath } from './pack-import.js';
 import { hostPayload, platformForProfile } from './preview-data.js';
-import { createWasmBridge } from './wasm-bridge.js';
+import { createWasmBridge, createFrameReader } from './wasm-bridge.js';
 const $ = id => document.getElementById(id);
 const surface = $('surface');
 const stage = $('stage');
@@ -14,7 +14,7 @@ const lowMemoryDevice = touchDevice || (navigator.deviceMemory && navigator.devi
 const ctx = surface.getContext('2d', { willReadFrequently: true });
 const status = message => $('status').textContent = message;
 const diag = message => $('diagnostics').textContent = String(message);
-let module, fs, bridge;
+let module, fs, bridge, readFrame;
 let engineStopped = true, engineStarting = true;
 let engineError = 'WebAssembly is starting';
 const call = (...args) => {
@@ -38,6 +38,7 @@ function stopEngine(error) {
     assetStatus('Engine unavailable · download edits before reloading');
     $('empty').textContent = `${engineError} Download your source before reloading the page.`;
     $('empty').hidden = false;
+    stage.dataset.renderState = 'error';
     setRenderer('software', 'Engine unavailable');
     updateDiagnostics();
     console.error('JSON UI engine:', error);
@@ -420,6 +421,7 @@ function compileDocument(preferred = '') {
     compileError = '';
     runtimeError = '';
     setCompileState(`Compiled ${selected}`, 'ok');
+    stage.dataset.renderState = 'pending';
     $('empty').hidden = true;
     events.length = 0;
     $('events').textContent = '';
@@ -827,8 +829,7 @@ function paint(scene, width, height, guiScale) {
     if (!ptr)
         fail();
     const size = raster.width * raster.height * 4;
-    const pixels = new Uint8ClampedArray(size);
-    pixels.set(module.HEAPU8.subarray(ptr, ptr + size));
+    const pixels = readFrame(ptr, size);
     ctx.setTransform(1, 0, 0, 1, 0, 0);
     ctx.globalAlpha = 1;
     ctx.putImageData(new ImageData(pixels, raster.width, raster.height), 0, 0);
@@ -858,8 +859,6 @@ function paint(scene, width, height, guiScale) {
 
 function tick(now) {
     requestAnimationFrame(tick);
-// Read-only hook for automated tests and debugging: the latest laid-out frame.
-globalThis.jsonuiPreviewFrame = () => frame;
     const dt = lastTime ? Math.min(.25, (now - lastTime) / 1000) : 0;
     lastTime = now;
     if (engineStopped || !selected || busy || stage.clientWidth < 2 || stage.clientHeight < 2 || document.hidden)
@@ -882,9 +881,12 @@ globalThis.jsonuiPreviewFrame = () => frame;
             fail();
         frame = JSON.parse(raw);
         paint(frame, width, height, scale);
+        runtimeError = '';
+        stage.dataset.renderState = 'ok';
         updateDiagnostics();
     } catch (error) {
         runtimeError = error.message;
+        stage.dataset.renderState = 'error';
         updateDiagnostics();
         console.error(error);
     }
@@ -1321,8 +1323,7 @@ async function startEngine() {
         const { default: createModule } = await import('./jsonui-preview.js');
         module = await createModule({ printErr: console.warn });
         bridge = createWasmBridge(module, stopEngine);
-        if (!module.HEAPU8)
-            throw Error('WebAssembly heap export missing; rebuild the preview.');
+        readFrame = createFrameReader(module);
         fs = module.FS;
         if (!fs || typeof fs.mkdirTree !== 'function' || typeof fs.writeFile !== 'function')
             throw Error('WebAssembly filesystem export missing; rebuild the preview.');
@@ -1346,6 +1347,8 @@ async function startEngine() {
         status('Standalone editor · import UI ZIP or retry vanilla');
     });
 }
+// Read-only hook for automated tests and debugging: the latest laid-out frame.
+globalThis.jsonuiPreviewFrame = () => frame;
 void startEngine();
 requestAnimationFrame(tick);
 

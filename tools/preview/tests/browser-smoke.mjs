@@ -5,6 +5,7 @@ import { createServer } from 'node:http';
 import { readFile } from 'node:fs/promises';
 import { extname, resolve, sep } from 'node:path';
 import { zipReader } from '../web/zip.js';
+import { observeBrowser, waitPreview, previewDiagnostics } from './browser-checks.mjs';
 
 const root = resolve(process.argv[2] || 'build-web/site');
 const mime = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.wasm': 'application/wasm', '.json': 'application/json', '.zip': 'application/zip', '.ttf': 'font/ttf' };
@@ -31,21 +32,14 @@ try {
         // Verify boot and real supplied UI definitions even without a network connection.
         await context.route('**/*', route => route.request().url().startsWith(origin + '/') ? route.continue() : route.abort());
         const page = await context.newPage();
-        page.on('pageerror', error => errors.push(error.message));
+        const messages = observeBrowser(page, origin, errors);
         page.setDefaultTimeout(90000);
-        return { context, page };
+        return { context, page, messages };
     }
-    const waitCompiled = (page, name) => page.waitForFunction(name =>
-        document.getElementById('compile-state').dataset.state === 'ok' &&
-        document.getElementById('entry').value === name, name);
-    const waitDraw = page => page.waitForFunction(() => /[1-9]\d* draws/.test(document.getElementById('draw-count').textContent));
-    const waitTemplates = page => page.waitForFunction(() => parseInt(document.getElementById('control-count').textContent) > 1000);
     const desktop = await open({ viewport: { width: 1440, height: 900 } });
     await desktop.page.goto(origin);
-    await waitCompiled(desktop.page, 'preview.main');
-    await waitDraw(desktop.page);
-    await waitTemplates(desktop.page);
-    await desktop.page.waitForFunction(() => document.getElementById('editor-engine').textContent === 'Monaco');
+    await waitPreview(desktop.page, desktop.messages, 'Desktop startup', { entry: 'preview.main', draws: 1, glyphs: 1 });
+    await waitPreview(desktop.page, desktop.messages, 'Vanilla and Monaco startup', { entry: 'preview.main', templates: 1001, editor: 'Monaco', draws: 1, glyphs: 1 });
     assert.ok(await desktop.page.locator('.monaco-editor').count());
     // Exercise the large real document rather than a small synthetic JSON string.
     const zip = zipReader(new Uint8Array(await readFile(resolve(root, 'vanilla-ui.zip'))));
@@ -54,16 +48,18 @@ try {
     const hud = await zip.read(hudPath);
     assert.ok(hud.length > 65536);
     await desktop.page.locator('#open-json').setInputFiles({ name: 'hud_screen.json', mimeType: 'application/json', buffer: Buffer.from(hud) });
-    await waitCompiled(desktop.page, 'hud.hud_screen');
-    await desktop.page.waitForFunction(() => parseInt(document.getElementById('draw-count').textContent) > 2);
+    // The bundled ZIP is UI-only and this test deliberately blocks the asset
+    // CDN. Validate native layout commands and a completed raster pass rather
+    // than requiring three textures to be present in the offline framebuffer.
+    await waitPreview(desktop.page, desktop.messages, 'Large HUD document', { entry: 'hud.hud_screen', commands: 1, rendered: true });
     await desktop.context.close();
     console.log('Desktop: real WASM boot, Monaco, bundled templates, and large HUD compilation passed');
 
     const mobile = await open({ viewport: { width: 390, height: 844 }, deviceScaleFactor: 3, isMobile: true, hasTouch: true });
     await mobile.page.goto(origin);
-    await waitCompiled(mobile.page, 'preview.main');
+    await waitPreview(mobile.page, mobile.messages, 'Mobile startup', { entry: 'preview.main' });
     await mobile.page.locator('button[data-panel="preview"]').click();
-    await waitDraw(mobile.page);
+    await waitPreview(mobile.page, mobile.messages, 'Mobile rasterizer', { entry: 'preview.main', draws: 1, glyphs: 1 });
     assert.equal(await mobile.page.locator('#editor-engine').textContent(), 'Touch editor');
     assert.equal(await mobile.page.locator('#stage').getAttribute('data-renderer'), 'software');
     await mobile.context.close();
@@ -83,6 +79,17 @@ try {
     const download = await downloadPromise;
     assert.equal(await readFile(await download.path(), 'utf8'), source);
     await broken.context.close();
+    // Exercise the exact missing-heap regression separately from the UTF-8 ABI.
+    const missingHeap = await open({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });
+    await missingHeap.page.route('**/jsonui-preview.js', route => route.fulfill({ contentType: 'text/javascript', body: 'export default async () => ({ _malloc() {}, _free() {}, ccall() {}, stringToUTF8() {} });' }));
+    await missingHeap.page.goto(origin);
+    try {
+        await missingHeap.page.waitForFunction(() => document.getElementById('compile-state').textContent.includes('requires the HEAPU8 runtime export'));
+        assert.match(await missingHeap.page.locator('#source').inputValue(), /Hello, JSON UI!/);
+    } catch (error) {
+        throw Error(`Missing heap ABI recovery: ${error.message}\n${await previewDiagnostics(missingHeap.page, missingHeap.messages)}`, { cause: error });
+    }
+    await missingHeap.context.close();
     console.log('Recovery: incompatible WASM reports actionable error; source editing and download still work');
     assert.deepEqual(errors, [], `Uncaught browser errors: ${errors.join('; ')}`);
 } finally {

@@ -10,7 +10,9 @@ target_link_options(jsonui-preview PRIVATE
     -sFORCE_FILESYSTEM=1
     -sINITIAL_MEMORY=67108864 -sMAXIMUM_MEMORY=1073741824
     -sSTACK_SIZE=8388608 -sSTACK_OVERFLOW_CHECK=2
-    "-sEXPORTED_RUNTIME_METHODS=['FS','ccall','stringToUTF8']" "-sEXPORTED_FUNCTIONS=['_main','_malloc','_free']"
+    # Emscripten >= 4.0.7 no longer exports heap views by default. The JS
+    # CPU renderer reads its RGBA framebuffer through HEAPU8 after each render.
+    "-sEXPORTED_RUNTIME_METHODS=['FS','ccall','stringToUTF8','HEAPU8']" "-sEXPORTED_FUNCTIONS=['_main','_malloc','_free']"
     "SHELL:--preload-file ${CMAKE_CURRENT_SOURCE_DIR}/examples/demo@/demo"
     "SHELL:--preload-file ${JSONUI_FONT_DIR}/unifont.hex@/fonts/unifont.hex"
     "SHELL:--preload-file ${JSONUI_FONT_DIR}/NotoSans.ttf@/fonts/NotoSans.ttf")

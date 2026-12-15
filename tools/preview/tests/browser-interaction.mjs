@@ -5,6 +5,7 @@ import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import { readFile } from 'node:fs/promises';
 import { extname, resolve, sep } from 'node:path';
+import { observeBrowser, waitPreview, previewDiagnostics } from './browser-checks.mjs';
 
 const root = resolve(process.argv[2] || 'build-web/site');
 const shot = process.argv[3];
@@ -42,23 +43,20 @@ const doc = {
         ]
     }
 };
-let browser;
+let browser, page, messages = [];
 try {
     browser = await chromium.launch({ args: ['--no-sandbox'], ...(process.env.CHROME_PATH ? { executablePath: process.env.CHROME_PATH } : {}) });
     const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
     await context.route('**/*', route => route.request().url().startsWith(origin + '/') ? route.continue() : route.abort());
-    const page = await context.newPage();
+    page = await context.newPage();
     const errors = [];
-    page.on('pageerror', error => errors.push(error.message));
+    messages = observeBrowser(page, origin, errors);
     page.setDefaultTimeout(90000);
     await page.goto(origin);
-    await page.waitForFunction(() => document.getElementById('compile-state').dataset.state === 'ok');
     // Wait for the bundled vanilla templates; importing them recompiles the document.
-    await page.waitForFunction(() => parseInt(document.getElementById('control-count').textContent) > 1000);
+    await waitPreview(page, messages, 'Interaction test startup', { entry: 'preview.main', templates: 1001, glyphs: 1 });
     await page.locator('#open-json').setInputFiles({ name: 'interact.json', mimeType: 'application/json', buffer: Buffer.from(JSON.stringify(doc)) });
-    await page.waitForFunction(() => document.getElementById('entry').value === 'interact.main' &&
-        document.getElementById('compile-state').dataset.state === 'ok');
-    await page.waitForFunction(() => /[1-9]\d* glyphs/.test(document.getElementById('draw-count').textContent));
+    await waitPreview(page, messages, 'Interaction test document', { entry: 'interact.main', glyphs: 1 });
     const surface = page.locator('#surface');
     const at = async (gx, gy) => {
         const box = await surface.boundingBox();
@@ -104,6 +102,9 @@ try {
     if (shot) await page.locator('#stage').screenshot({ path: shot });
     assert.deepEqual(errors, [], errors.join('; '));
     console.log('Interaction: typing, caret editing, selection, wheel and thumb scrolling, slider drag passed');
+} catch (error) {
+    if (page) console.error(await previewDiagnostics(page, messages));
+    throw error;
 } finally {
     await browser?.close();
     await new Promise(r => server.close(r));
