@@ -1,6 +1,7 @@
 #pragma once
 #include "jsonui/detail/UiExpr.hpp"
 #include "jsonui/detail/UiLayout.hpp"
+#include <string_view>
 #include <unordered_map>
 
 namespace jsonui::engine::layout {
@@ -32,6 +33,16 @@ class Evaluator {
 
     void FitSliders(LNode& n);
 
+    // Incremental evaluation: index `previous` (the last tree) and mark which of its controls no
+    // longer match the host data. Instantiate then reuses the rest.
+    void PrepareReuse(std::unique_ptr<LNode>& previous);
+
+    void EnableMemo(bool on) noexcept {
+        memoize = on;
+    }
+
+    std::size_t reused = 0;
+
   private:
     size_t instantiated = 0;
     const UiData& data;
@@ -40,6 +51,11 @@ class Evaluator {
     mutable std::unordered_map<std::string, int> collectionSizes;
     bool Global(const std::string& name, json::Value& out) const;
     int CollectionSize(const std::string& name) const;
+    bool ReadGlobal(const std::string& name, json::Value& out) const;
+    int ReadCollectionSize(const std::string& name) const;
+    bool CollectionValue(const std::string& collection, int index, const std::string& binding,
+                         json::Value& out) const;
+    std::vector<FactoryItem> Factory(const std::string& name) const;
 
     std::unordered_map<std::string, std::pair<int, int>> imageSizes;
     std::unordered_map<std::string, int> radioIndices;
@@ -49,7 +65,9 @@ class Evaluator {
     struct NameScope {
         NameScope* parent = nullptr;
         const LNode* owner = nullptr;
-        std::unordered_map<std::string, const LNode*> names{}, direct{};
+        // Keys view the names stored in the LNodes and Nodes of the tree being built, which outlive
+        // every scope, so building the scopes allocates no strings.
+        std::unordered_map<std::string_view, const LNode*, detail::fast_string_hash> names{}, direct{};
     };
 
     struct ScopeGuard {
@@ -66,6 +84,59 @@ class Evaluator {
     };
 
     NameScope* activeScope = nullptr;
+
+    // The control whose instantiation is running; host reads are logged into its memo.
+    LNode* recording = nullptr;
+    bool memoize = false;
+    void Record(EvalRead read) const;
+    // The control being built depends on something reads cannot capture (animation, other controls).
+    void Volatile() const;
+    bool Requery(const EvalRead& read) const;
+
+    struct PreviousNode {
+        LNode* node;
+        LNode* parent;
+        std::size_t index;
+    };
+
+    // Several controls can share an instance key (siblings repeated from the same path); they are
+    // told apart by their source node and taken in build order.
+    std::unordered_map<std::string_view, std::vector<PreviousNode>, detail::fast_string_hash> previous;
+    std::unique_ptr<LNode>* previousRoot = nullptr;
+    std::unique_ptr<LNode> TryReuse(const std::string& key, const Node& node, const Vars* factoryVars,
+                                    int parentLayer, float inheritedAlpha, bool parentEnabled,
+                                    bool parentVisible, const char* runtimeName, bool artwork, double age);
+    void Adopt(LNode& reused, NameScope* into);
+    static void Inherit(LNode& n, float inheritedAlpha, int parentLayer);
+    // Folds a kept child's memo into its parent's (variable reads, reusability, build order).
+    static void Keep(NodeMemo& parent, NodeMemo& child);
+    static void MergeVarReads(NodeMemo& into, const NodeMemo& from);
+    int widgetDepth = 0;
+
+    // Variables are layered instead of copied: a control's conditional variables (and a factory
+    // item's variables) live in their own small map whose parent is the enclosing scope's map.
+    // Copying every inherited $variable for every control used to dominate layout time.
+    std::unordered_map<const Vars*, const Vars*> varParents;
+
+    struct VarLayer {
+        Evaluator& owner;
+        const Vars* layer;
+
+        VarLayer(Evaluator& owner, const Vars& layer, const Vars* parent) : owner(owner), layer(&layer) {
+            owner.varParents.insert_or_assign(&layer, parent);
+        }
+
+        ~VarLayer() {
+            owner.varParents.erase(layer);
+        }
+
+        VarLayer(const VarLayer&) = delete;
+        VarLayer& operator=(const VarLayer&) = delete;
+    };
+
+    const json::Value* FindVar(const Vars* vars, const std::string& name) const;
+    // All variables visible from `vars`, nearest layer winning (for whole-map substitution).
+    Vars FlattenVars(const Vars* vars) const;
     Collection Row(const std::string& name, int index) const;
     mutable std::vector<std::pair<const LNode*, std::string>> defaultReads;
     void MaterializeDefaults(LNode& n, const Vars* vars) const;

@@ -1,4 +1,6 @@
 #pragma once
+#include "jsonui/detail/FastHash.hpp"
+#include <unordered_set>
 
 #include <jsonui/detail/JsonUi.hpp>
 #include <jsonui/frame.hpp>
@@ -34,7 +36,8 @@ class widget_state {
     std::unordered_map<std::string, edit_session> edits;
 
     std::vector<binding_write> apply(const frame& scene, const input_event& event);
-    void prune(const std::unordered_set<std::string>& previous, const std::unordered_set<std::string>& live);
+    using key_set = std::unordered_set<hashed_view, hashed_view_hash, hashed_view_equal>;
+    void prune(const key_set& previous, const key_set& live);
     void set(std::string_view path, std::string_view key, value data);
     std::vector<std::string> external_write(std::string_view name, std::string_view collection = {});
 

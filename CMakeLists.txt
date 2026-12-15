@@ -15,6 +15,7 @@ add_library(jsonui STATIC
     src/assets/Library.cpp
     src/assets/Assets.cpp
     src/runtime/Evaluate.cpp
+    src/runtime/Incremental.cpp
     src/runtime/Input.cpp
     src/runtime/Focus.cpp
     src/runtime/WidgetState.cpp
@@ -54,6 +55,8 @@ if(JSONUI_BUILD_TOOLS)
     target_link_libraries(jsonui-inspect PRIVATE jsonui::jsonui)
     add_executable(jsonui-render tools/render/main.cpp)
     target_link_libraries(jsonui-render PRIVATE jsonui::jsonui)
+    add_executable(jsonui-bench tools/bench/main.cpp)
+    target_link_libraries(jsonui-bench PRIVATE jsonui::jsonui)
     add_executable(jsonui-example examples/basic.cpp)
     target_link_libraries(jsonui-example PRIVATE jsonui::jsonui)
 endif()

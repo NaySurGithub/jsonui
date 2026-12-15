@@ -57,13 +57,21 @@ inline bool flag(const value& props, const char* key, bool fallback = false) {
 }
 
 // Source-over with straight alpha in the destination.
+// A channel in [0, 1] as a byte, rounding halves up exactly like std::lround (which is a libm call,
+// and this runs four times per blended pixel).
+inline std::uint8_t to_byte(float v) noexcept {
+    const float scaled = std::clamp(v, 0.f, 1.f) * 255.f;
+    const auto whole = static_cast<int>(scaled);
+    return static_cast<std::uint8_t>(whole + (scaled - static_cast<float>(whole) >= 0.5f));
+}
+
 inline void blend(std::uint8_t* d, float r, float g, float b, float a) {
     if (a <= 0)
         return;
     if (a >= 1) {
-        d[0] = static_cast<std::uint8_t>(std::lround(std::clamp(r, 0.f, 1.f) * 255.f));
-        d[1] = static_cast<std::uint8_t>(std::lround(std::clamp(g, 0.f, 1.f) * 255.f));
-        d[2] = static_cast<std::uint8_t>(std::lround(std::clamp(b, 0.f, 1.f) * 255.f));
+        d[0] = to_byte(r);
+        d[1] = to_byte(g);
+        d[2] = to_byte(b);
         d[3] = 255;
         return;
     }
@@ -73,12 +81,12 @@ inline void blend(std::uint8_t* d, float r, float g, float b, float a) {
         return;
     const auto mix = [&](std::uint8_t dst, float src) {
         const float v = (src * a + (dst / 255.f) * da * (1 - a)) / oa;
-        return static_cast<std::uint8_t>(std::lround(std::clamp(v, 0.f, 1.f) * 255.f));
+        return to_byte(v);
     };
     d[0] = mix(d[0], r);
     d[1] = mix(d[1], g);
     d[2] = mix(d[2], b);
-    d[3] = static_cast<std::uint8_t>(std::lround(std::clamp(oa, 0.f, 1.f) * 255.f));
+    d[3] = to_byte(oa);
 }
 
 enum class sample_mode { color, sdf, coverage };
@@ -138,21 +146,25 @@ struct canvas {
         const float texel_px = pw / std::fabs(src.width);
         // Common sprite path: unmodified point-sampled texture, no tint/filter/shear.
         // Preserve the exact source-over implementation for partially transparent pixels.
-        if (!bilinear && !grayscale && mode == sample_mode::color && shear_px == 0 &&
-            tint.r == 1.f && tint.g == 1.f && tint.b == 1.f && tint.a == 1.f) {
+        if (!bilinear && !grayscale && mode == sample_mode::color && shear_px == 0 && tint.r == 1.f &&
+            tint.g == 1.f && tint.b == 1.f && tint.a == 1.f) {
             for (int y = area.y0; y < area.y1; ++y) {
                 const float fy = (static_cast<float>(y - box.y0) + .5f) / ph;
-                if (fy < 0 || fy > 1) continue;
+                if (fy < 0 || fy > 1)
+                    continue;
                 const int sy = std::clamp(static_cast<int>(std::floor(src.y + fy * src.height)), ty0, ty1);
                 auto* dstPixel = img.rgba.data() + (std::size_t(y) * img.width + area.x0) * 4;
                 for (int x = area.x0; x < area.x1; ++x, dstPixel += 4) {
                     const float fx = (static_cast<float>(x - box.x0) + .5f) / pw;
-                    if (fx < 0 || fx >= 1) continue;
+                    if (fx < 0 || fx >= 1)
+                        continue;
                     const int sx = std::clamp(static_cast<int>(std::floor(src.x + fx * src.width)), tx0, tx1);
                     const auto* srcPixel = tex.pixel(sx, sy);
-                    if (srcPixel[3] == 255) std::memcpy(dstPixel, srcPixel, 4);
+                    if (srcPixel[3] == 255)
+                        std::memcpy(dstPixel, srcPixel, 4);
                     else if (srcPixel[3] != 0)
-                        blend(dstPixel, srcPixel[0] / 255.f, srcPixel[1] / 255.f, srcPixel[2] / 255.f, srcPixel[3] / 255.f);
+                        blend(dstPixel, srcPixel[0] / 255.f, srcPixel[1] / 255.f, srcPixel[2] / 255.f,
+                              srcPixel[3] / 255.f);
                 }
             }
             return;
@@ -274,8 +286,7 @@ struct canvas {
                 for (int i = 0; i < 3; ++i) {
                     const float s = t[i] / 255.f, dv = d[i] / 255.f;
                     const float out = s * (1 - dv) + dv * (1 - s);
-                    d[i] = static_cast<std::uint8_t>(
-                        std::lround(std::clamp(dv + (out - dv) * a, 0.f, 1.f) * 255.f));
+                    d[i] = to_byte(dv + (out - dv) * a);
                 }
                 d[3] = std::max<std::uint8_t>(d[3], t[3]);
             }

@@ -1,5 +1,6 @@
 #pragma once
 #include "jsonui/animation.hpp"
+#include "jsonui/detail/FastHash.hpp"
 #include "jsonui/detail/FontKind.hpp"
 #include "jsonui/detail/JsonUi.hpp"
 #include "jsonui/detail/UiTextureMeta.hpp"
@@ -7,6 +8,8 @@
 
 #include <algorithm>
 #include <array>
+#include <cstdint>
+#include <deque>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -82,8 +85,14 @@ struct AnimHost {
     };
 
     std::unordered_map<std::string, BindingRec> bindingRecs;
-    std::unordered_set<std::string> liveInstances;
-    std::unordered_set<std::string> evaluatedAnimationOwners;
+    using KeySet = std::unordered_set<std::string, detail::fast_string_hash, std::equal_to<>>;
+    // Views of the instance keys of the controls in the evaluated tree: valid while that tree lives
+    // (an EvaluationCache can retain replaced trees; see EvaluationCache::retainRetired).
+    using KeyViews =
+        std::unordered_set<detail::hashed_view, detail::hashed_view_hash, detail::hashed_view_equal>;
+    KeyViews liveInstances;
+    KeyViews evaluatedAnimationOwners;
+    std::deque<std::string> liveStorage; // keys of live controls that were not kept in the tree
     std::unordered_map<std::string, double> events;
     std::unordered_map<std::string, uint64_t> eventSerials;
     uint64_t nextEventSerial = 0;
@@ -91,8 +100,8 @@ struct AnimHost {
     bool replayNeeded = false;
     animation_notifications notifications;
     std::string rootKey;
-    std::unordered_set<std::string> destroyed;
-    std::unordered_set<std::string> destroyedSeen;
+    KeySet destroyed;
+    KeySet destroyedSeen;
 
     double TransitionRemaining(const std::string& event) const {
         const auto serial = eventSerials.find(event);
@@ -144,8 +153,13 @@ struct AnimHost {
     }
 };
 
+class EvaluationCache;
+
 struct UiServices {
     bool hostWidgetPresentation = false;
+    // Bump when anything that evaluation reads without going through UiData changes (language,
+    // fonts, packs, texture metadata). An EvaluationCache starts over when it differs.
+    std::uint64_t contentGeneration = 0;
     float scrollOffset = 0;
     const std::unordered_map<std::string, float>* scrollOffsets = nullptr;
 
@@ -176,8 +190,59 @@ struct UiServices {
     bool cacheHostReads = false;
 };
 
+// One host read made while instantiating a control, kept so the next evaluation can tell whether
+// the control (and everything under it) would come out the same.
+struct EvalRead {
+    enum class Kind : std::uint8_t {
+        Global,
+        CollectionValue,
+        CollectionSize,
+        CollectionIdentity,
+        Factory,
+        State,
+        Override,
+        Alpha,
+        Destroyed
+    };
+    Kind kind = Kind::Global;
+    bool found = false;
+    int index = -1;
+    std::string a, b, c;
+    json::Value value;
+    std::optional<float> number;
+    std::optional<Vars> vars;
+    std::vector<FactoryItem> items;
+};
+
+// Bookkeeping for incremental evaluation; only present when an EvaluationCache is in use.
+struct NodeMemo {
+    std::vector<EvalRead> reads;                                          // made by this control itself
+    std::vector<std::pair<std::string, std::optional<json::Value>>> vars; // $variables read in the subtree
+    std::vector<AnimHost::BindingRec*> bindingRecs;                       // binding records it owns
+    // Instantiate arguments that shape the result besides the reads.
+    const Node* node = nullptr;
+    std::string runtimeName;
+    double age = 0;
+    float inheritedAlpha = 1;
+    int parentLayer = 0;
+    bool parentEnabled = true, parentVisible = true, artwork = false, hasRuntimeName = false;
+    // State right after instantiation; layout and widget visuals change these afterwards.
+    bool visible = true, paint = true;
+    bool reusable = true;        // false when it depends on animation, other controls or time
+    bool animationOwner = false; // visible when built, so it registered as an animation owner
+    // Own contributions to the inherited alpha and layer, so a reused subtree follows a parent fade.
+    float ownAlpha = 1;
+    int ownLayer = 0;
+    bool propagateAlpha = false;
+    bool adopted = false; // reused into the current tree
+    bool stale = false;   // set while validating against a new frame
+    std::uint32_t buildRank = 0, nextRank = 0;
+    std::size_t keyHash = 0; // fast_string_hash of the instance key
+};
+
 struct LNode {
     const Node* src = nullptr;
+    std::unique_ptr<NodeMemo> memo;
     std::string type;
     std::string id;
     bool visible = true, enabled = true;
@@ -247,4 +312,44 @@ struct LNode {
 
 std::unique_ptr<LNode> EvaluateTree(const Node& root, const UiData& data, const UiServices& services,
                                     float guiW, float guiH);
+
+// Keeps the previous evaluation so the next one can reuse every control whose inputs (bindings,
+// collections, variables, widget state) did not change, instead of rebuilding the whole tree.
+class EvaluationCache {
+  public:
+    void Reset() noexcept {
+        tree_.reset();
+        root_ = nullptr;
+    }
+
+    const LNode* Tree() const noexcept {
+        return tree_.get();
+    }
+
+    // Statistics of the last evaluation.
+    std::size_t reusedControls = 0;
+    // Keep replaced trees (and with them the keys AnimHost::liveInstances views) until
+    // ReleaseRetired(), for hosts that compare live sets across evaluations.
+    bool retainRetired = false;
+
+    void ReleaseRetired() noexcept {
+        retired_.clear();
+    }
+
+  private:
+    friend const LNode* EvaluateTree(const Node&, const UiData&, const UiServices&, EvaluationCache&, float,
+                                     float);
+    std::unique_ptr<LNode> tree_;
+    std::vector<std::unique_ptr<LNode>> retired_;
+    const Node* root_ = nullptr;
+    const AnimHost* anim_ = nullptr;
+    std::uint64_t generation_ = 0, recEpoch_ = 0;
+    float guiScale_ = 0;
+    std::string rootKey_;
+};
+
+// Incremental form of EvaluateTree: the result is owned by `cache` and stays valid until the next
+// call with the same cache. Call cache.Reset() whenever the compiled tree is rebuilt.
+const LNode* EvaluateTree(const Node& root, const UiData& data, const UiServices& services,
+                          EvaluationCache& cache, float guiW, float guiH);
 }

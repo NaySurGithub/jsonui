@@ -5,8 +5,8 @@
 #include <algorithm>
 #include <array>
 #include <initializer_list>
+#include <span>
 #include <string_view>
-#include <unordered_set>
 
 namespace jsonui::engine::layout {
 namespace {
@@ -17,37 +17,42 @@ bool state(const LNode& node, const char* key, bool fallback = false) {
     return fallback;
 }
 
+std::string_view name_of(const LNode& node, const char* role) {
+    const auto* value = node.Get(role);
+    return value && value->IsString() ? std::string_view(value->StringOrEmpty()) : std::string_view{};
+}
+
+// Shows the first visible child named by `preference` and hides the other children named by `roles`.
+// Runs for every widget on every layout, so it works on views of the property strings.
 void select_artwork(LNode& node, std::initializer_list<const char*> roles,
                     std::initializer_list<const char*> preference) {
-    std::unordered_set<std::string> variants;
-    for (const char* role : roles) {
-        auto name = node.Str(role);
-        if (!name.empty())
-            variants.insert(std::move(name));
-    }
-    if (variants.empty())
+    std::array<std::string_view, 8> variants{};
+    std::size_t count = 0;
+    for (const char* role : roles)
+        if (const auto name = name_of(node, role); !name.empty() && count < variants.size())
+            variants[count++] = name;
+    if (!count)
         return;
 
-    std::string chosen;
+    std::string_view chosen;
     for (const char* role : preference) {
-        auto name = node.Str(role);
+        const auto name = name_of(node, role);
         if (name.empty())
             continue;
-        const auto found = std::ranges::find_if(node.kids, [&](const auto& child) {
-            return child->id == name && child->visible;
-        });
-        if (found != node.kids.end()) {
-            chosen = std::move(name);
+        if (std::ranges::any_of(node.kids, [&](const auto& child) {
+                return child->id == name && child->visible;
+            })) {
+            chosen = name;
             break;
         }
     }
 
     if (chosen.empty())
         return;
-    for (auto& child : node.kids) {
-        if (variants.contains(child->id))
+    const auto named = std::span(variants).first(count);
+    for (auto& child : node.kids)
+        if (std::ranges::find(named, std::string_view(child->id)) != named.end())
             child->paint = child->id == chosen;
-    }
 }
 
 void button_artwork(LNode& node, bool hover, bool pressed) {
@@ -113,7 +118,7 @@ bool IsWidgetArtwork(const LNode& parent, std::string_view child) {
           "checked_locked_control", "unchecked_locked_control", "checked_locked_hover_control",
           "unchecked_locked_hover_control", "background_control", "background_hover_control",
           "progress_control", "progress_hover_control"}) {
-        if (parent.Str(key) == child)
+        if (const auto name = name_of(parent, key); !name.empty() && name == child)
             return true;
     }
     return false;

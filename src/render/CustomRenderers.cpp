@@ -397,7 +397,9 @@ bool vignette(custom_context& c) {
 
 bool progress_bar(custom_context& c) {
     const bool storage = flag_of(c.node, "is_storage_bar"), durability = flag_of(c.node, "is_durability");
-    if (!flag_of(c.node, durability ? "#touch_progress_bar_visible" : "#progress_bar_visible"))
+    const bool touch = c.hud && c.hud->touch;
+    if (!flag_of(c.node,
+                 !storage && (touch || durability) ? "#touch_progress_bar_visible" : "#progress_bar_visible"))
         return true;
     const double total = number_of(c.node, "#progress_bar_total_amount"),
                  current = number_of(c.node, "#progress_bar_current_amount");
@@ -432,6 +434,60 @@ bool progress_bar(custom_context& c) {
                                                           : std::floor(r * w);
     rectangle(available, h - inset, secondary);
     rectangle(std::min(available, filled), h - inset, primary);
+    return true;
+}
+
+// Fills a regular 24-gon of radius `radius` centred on (cx, cy), minus a concentric hole of
+// radius * hole, the shape of the game's touch indicator mask.
+void polygon_ring(custom_context& c, float cx, float cy, float radius, float hole, rgba color) {
+    constexpr int segments = 24;
+    constexpr float wedge = 2 * std::numbers::pi_v<float> / segments;
+    const auto box = intersect(c.cv.snap({cx - radius, cy - radius, radius * 2, radius * 2}), c.clip);
+    const float gs = c.cv.gs;
+    const auto inside = [&](float dx, float dy, float r) {
+        const float distance = std::hypot(dx, dy);
+        if (distance > r)
+            return false;
+        float angle = std::atan2(dy, dx);
+        if (angle < 0)
+            angle += 2 * std::numbers::pi_v<float>;
+        const float local = std::fmod(angle, wedge) - wedge / 2;
+        return distance * std::cos(local) <= r * std::cos(wedge / 2);
+    };
+    for (int y = box.y0; y < box.y1; ++y)
+        for (int x = box.x0; x < box.x1; ++x) {
+            const float dx = (static_cast<float>(x) + .5f) / gs - cx,
+                        dy = (static_cast<float>(y) + .5f) / gs - cy;
+            if (!inside(dx, dy, radius) || (hole > 0 && inside(dx, dy, radius * hole)))
+                continue;
+            blend(c.cv.img.rgba.data() + (std::size_t(y) * std::size_t(c.cv.img.width) + std::size_t(x)) * 4,
+                  color.r, color.g, color.b, color.a * c.node.alpha);
+        }
+}
+
+// The touch interaction ring around the finger; it fades in while interact is held and fills with
+// the block-breaking progress.
+bool progress_indicator(custom_context& c) {
+    if (!c.hud)
+        return true;
+    const auto& h = *c.hud;
+    const float progress = std::isfinite(h.break_progress) ? std::clamp(h.break_progress, 0.f, 1.f) : 0.f;
+    if (h.hide_gui || !h.show_touch_indicator || !h.free_aim || h.aiming_bow)
+        return true;
+    c.state.indicator_fade = std::clamp(c.state.indicator_fade + (h.interact_held ? .02f : -.04f), 0.f, 1.f);
+    if (!c.state.indicator_fade && !progress)
+        return true;
+    constexpr float inner = .95f;
+    const float mesh_radius =
+        std::min(40.f, static_cast<float>(std::max(0, h.touch_dpi)) * .472440f * .333300f);
+    const float scale = c.cv.gs;
+    if (!mesh_radius || !(scale > 0) || !std::isfinite(h.pointer_x) || !std::isfinite(h.pointer_y))
+        return true;
+    const float radius = 3.5f * mesh_radius / scale;
+    const rgba color{1, 1, 1, c.state.indicator_fade * (h.hit_in_range ? .8f : .4f)};
+    polygon_ring(c, h.pointer_x, h.pointer_y, radius, inner, color);
+    if (progress > 0)
+        polygon_ring(c, h.pointer_x, h.pointer_y, radius * inner * (.5f + .5f * progress), 0, color);
     return true;
 }
 
@@ -698,6 +754,8 @@ bool draw_custom(std::string_view r, custom_context& c) {
         return vignette(c);
     if (r == "progress_bar_renderer")
         return progress_bar(c);
+    if (r == "progress_indicator_renderer")
+        return progress_indicator(c);
     if (r == "mob_effects_renderer")
         return mob_effects(c);
     if (r == "hover_text_renderer")

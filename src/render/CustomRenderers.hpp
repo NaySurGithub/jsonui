@@ -34,6 +34,7 @@ struct custom_state {
     std::string gif_path;
     std::shared_ptr<gif_frames> gif;
     double started = -1;
+    float indicator_fade = 0;
 };
 
 struct custom_context {

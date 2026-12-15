@@ -27,6 +27,15 @@ HUD and menu custom renderers (hearts, armor, hunger, bubbles, crosshair, progre
 text, QR codes, GIFs...) draw from `render_options::hud`; renderers that show game-rendered content
 (items, models, profile pictures) ask `render_options::host_images` for pixels.
 
+## Benchmark
+
+```sh
+build/jsonui-bench --pack /path/to/resource_pack --frames 120 hud.hud_screen pause.pause_screen
+```
+
+Reports, per screen, the median milliseconds to compile, lay out (first, unchanged, after a binding
+change, animated) and rasterize a frame, plus heap allocations per layout.
+
 ## Editor
 
 Configure with `-DJSONUI_BUILD_WEB_PREVIEW=ON` under Emscripten to build `site/`.

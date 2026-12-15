@@ -1531,7 +1531,7 @@ text_layout font_system::layout_impl(std::string_view text, const text_style& st
     }
     for (const auto& l : lines) {
         out.line_widths.push_back(l.width);
-        out.width = std::max(out.width, std::ceil(l.width - 1e-4f));
+        out.width = std::max(out.width, std::ceil(l.width));
         std::string shown;
         for (const auto& letter : l.letters) {
             if (letter.synthetic)

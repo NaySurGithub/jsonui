@@ -9,12 +9,19 @@
 #include <system_error>
 
 namespace jsonui::json {
+namespace {
+// Keys of one object mostly differ in length or first byte; check those before comparing bytes.
+bool SameKey(const std::string& member, std::string_view key) noexcept {
+    return member.size() == key.size() && (key.empty() || (member[0] == key[0] && member == key));
+}
+}
+
 const Value* Value::Find(std::string_view key) const {
     const auto* members = GetIf<Object>();
     if (!members)
         return nullptr;
     for (auto it = members->rbegin(); it != members->rend(); ++it)
-        if (it->first == key)
+        if (SameKey(it->first, key))
             return &it->second;
     return nullptr;
 }
@@ -26,7 +33,7 @@ Value* Value::Find(std::string_view key) {
 Value& Value::Set(std::string_view key, Value value) {
     if (auto* members = GetIf<Object>()) {
         for (auto& [member, current] : *members) {
-            if (member == key) {
+            if (SameKey(member, key)) {
                 current = std::move(value);
                 return current;
             }

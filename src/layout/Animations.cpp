@@ -174,7 +174,7 @@ void Evaluator::RunAnimation(const std::string& ref, const std::string& ns, cons
                                                : json::Value();
         inlineDef = {};
         if (vars)
-            def = Substitute(def, *vars);
+            def = Substitute(def, FlattenVars(vars));
         if (!def.IsObject())
             break;
         Step s;
@@ -501,15 +501,17 @@ void Evaluator::RunAnimation(const std::string& ref, const std::string& ns, cons
 void Evaluator::ApplyAnimations(LNode& n, const std::string& instanceKey, const Vars* vars) {
     if (!services.anim || !n.src)
         return;
-    services.anim->evaluatedAnimationOwners.insert(instanceKey);
+    services.anim->evaluatedAnimationOwners.emplace(instanceKey);
     const auto isTrack = [](const json::Value* v) {
         return v && ((v->IsString() && v->StringOrEmpty().starts_with('@')) ||
                      (v->IsObject() && v->Find("anim_type")));
     };
     constexpr const char* properties[] = {"alpha", "offset", "size", "uv", "color", "clip_ratio"};
-    if (!n.Get("anims") && std::none_of(std::begin(properties), std::end(properties),
-                                      [&](const char* name) { return isTrack(n.Get(name)); }))
+    if (!n.Get("anims") && std::none_of(std::begin(properties), std::end(properties), [&](const char* name) {
+            return isTrack(n.Get(name));
+        }))
         return;
+    Volatile(); // animated: its properties change with time
     std::unordered_set<std::string> seen;
     std::unordered_map<std::string, json::Value> out;
     std::unordered_map<std::string, uint64_t> priorities;

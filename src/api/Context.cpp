@@ -2,6 +2,7 @@
 #include "jsonui/detail/WidgetState.hpp"
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <jsonui/jsonui.hpp>
 #include <stdexcept>
 #include <unordered_map>
@@ -141,6 +142,9 @@ struct screen::impl {
     detail::widget_state widgets;
     build_report report;
     std::unique_ptr<engine::Node> tree;
+    // The previous evaluation; layout reuses every control whose inputs did not change.
+    engine::EvaluationCache cache;
+    std::uint64_t content_generation = 0;
     frame output;
     bool dirty = true, compile_dirty = true;
     size_t evaluations = 0, compilations = 0;
@@ -533,6 +537,7 @@ void screen::update(double dt) {
 
 void screen::invalidate() {
     p->dirty = true;
+    ++p->content_generation;
     if (p->resources)
         p->resources->invalidate();
 }
@@ -543,6 +548,7 @@ const frame& screen::layout(extent viewport) {
         throw std::invalid_argument("jsonui: invalid viewport");
     if (p->compile_dirty) {
         p->report = {};
+        p->cache.Reset();
         p->tree = engine::BuildTree(*p->lib, p->reference, p->variables, p->report, true, &p->data.global);
         p->compile_dirty = false;
         p->dirty = true;
@@ -557,21 +563,27 @@ const frame& screen::layout(extent viewport) {
     if (!svc.fonts && !svc.textWidth)
         svc.fonts = p->fonts;
     svc.guiScale = p->gui_scale;
+    svc.contentGeneration = p->content_generation;
 
     bindings stateScratch, overrideScratch;
     const auto externalState = svc.controlProperties;
     const auto externalOverride = svc.controlOverrides;
     const auto combine = [](auto& scratch, const auto& callback, const auto& local,
                             std::string_view path) -> const bindings* {
-        scratch.clear();
-        if (callback) {
-            if (const auto* provided = callback(path))
-                scratch = *provided;
-        }
-        if (const auto it = local.find(std::string(path)); it != local.end()) {
-            for (const auto& [name, data] : it->second)
-                scratch.insert_or_assign(name, data);
-        }
+        // Most controls have no state: answer without copying or building a key.
+        const bindings* provided = callback ? callback(path) : nullptr;
+        if (local.empty())
+            return provided && !provided->empty() ? provided : nullptr;
+        thread_local std::string key;
+        key.assign(path);
+        const auto it = local.find(key);
+        if (it == local.end())
+            return provided && !provided->empty() ? provided : nullptr;
+        if (!provided)
+            return it->second.empty() ? nullptr : &it->second;
+        scratch = *provided;
+        for (const auto& [name, data] : it->second)
+            scratch.insert_or_assign(name, data);
         return scratch.empty() ? nullptr : &scratch;
     };
     svc.controlProperties = [&](std::string_view path) {
@@ -633,21 +645,33 @@ const frame& screen::layout(extent viewport) {
     p->output.viewport = viewport;
     p->output.controls.clear();
     p->output.draws.clear();
+    // The previous live set views keys in the previous trees, which the cache retains until pruned.
+    p->cache.retainRetired = true;
     auto previous = std::move(p->anim.liveInstances);
+    auto previousStorage = std::move(p->anim.liveStorage);
     p->anim.liveInstances.clear();
+    p->anim.liveStorage.clear();
+    // About as many controls as last time: size the set once instead of rehashing while it grows.
+    p->anim.liveInstances.reserve(previous.size());
     if (p->tree) {
-        auto result = engine::EvaluateTree(*p->tree, p->data, svc, viewport.width, viewport.height);
-
+        static const bool incremental = !std::getenv("JSONUI_NO_INCREMENTAL");
+        if (!incremental)
+            p->cache.Reset();
+        const auto* result =
+            engine::EvaluateTree(*p->tree, p->data, svc, p->cache, viewport.width, viewport.height);
         for (int pass = 1; pass < 8 && p->anim.replayNeeded; ++pass)
-            result = engine::EvaluateTree(*p->tree, p->data, svc, viewport.width, viewport.height);
+            result = engine::EvaluateTree(*p->tree, p->data, svc, p->cache, viewport.width, viewport.height);
         if (result)
             emit(p->output, *result, {0, 0, viewport.width, viewport.height});
     } else {
+        p->cache.Reset();
         p->anim.bindingRecs.clear();
         p->anim.recs.clear();
         p->anim.animating = false;
     }
     p->widgets.prune(previous, p->anim.liveInstances);
+    previous.clear();
+    p->cache.ReleaseRetired();
     p->scroll_ranges.clear();
     for (auto& [key, v] : writes) {
         if (key.starts_with("\x01range:"))

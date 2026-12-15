@@ -112,10 +112,9 @@ const value* widget_state::get(const control& node, std::string_view key) const 
     return node.property_bag.Find(key);
 }
 
-void widget_state::prune(const std::unordered_set<std::string>& previous,
-                         const std::unordered_set<std::string>& live) {
+void widget_state::prune(const key_set& previous, const key_set& live) {
     const auto removed = [&](const std::string& path) {
-        return previous.contains(path) && !live.contains(path);
+        return previous.contains(std::string_view(path)) && !live.contains(std::string_view(path));
     };
     std::erase_if(properties, [&](const auto& entry) {
         return removed(entry.first);

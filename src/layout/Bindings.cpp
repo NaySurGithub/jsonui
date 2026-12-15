@@ -8,6 +8,7 @@
 #include <ranges>
 
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <cctype>
 #include <cmath>
@@ -122,7 +123,7 @@ bool Evaluator::Lookup(const LNode& n, const std::string& name, const Vars* vars
             }
         }
         if (n.rawChatIndex >= 0 && (name == "#text" || name == "#chat_text") &&
-            data.CollectionValue("chat_text_grid", n.rawChatIndex, "#chat_text", out))
+            CollectionValue("chat_text_grid", n.rawChatIndex, "#chat_text", out))
             return true;
 
         if (name == "#index" && n.index >= 0) {
@@ -152,18 +153,56 @@ bool Evaluator::Lookup(const LNode& n, const std::string& name, const Vars* vars
             return true;
         }
 
-        if (n.index >= 0 && !n.collection.empty() && data.CollectionValue(n.collection, n.index, name, out))
+        if (n.index >= 0 && !n.collection.empty() && CollectionValue(n.collection, n.index, name, out))
             return true;
         return Global(name, out);
     }
     if (name[0] == '$' && vars) {
-        auto it = vars->find(name);
-        if (it != vars->end()) {
-            out = it->second;
+        if (const auto* value = FindVar(vars, name)) {
+            out = *value;
             return true;
         }
     }
     return false;
+}
+
+const json::Value* Evaluator::FindVar(const Vars* vars, const std::string& name) const {
+    const json::Value* found = nullptr;
+    for (; vars && !found;) {
+        if (const auto it = vars->find(name); it != vars->end())
+            found = &it->second;
+        else {
+            const auto parent = varParents.find(vars);
+            vars = parent != varParents.end() ? parent->second : nullptr;
+        }
+    }
+    if (memoize && recording && recording->memo) {
+        auto& reads = recording->memo->vars;
+        const auto same = [&](const auto& read) {
+            return read.first == name && read.second.has_value() == (found != nullptr) &&
+                   (!found || *read.second == *found);
+        };
+        if (std::ranges::none_of(reads, same))
+            reads.emplace_back(name, found ? std::optional<json::Value>(*found) : std::nullopt);
+    }
+    return found;
+}
+
+Vars Evaluator::FlattenVars(const Vars* vars) const {
+    Volatile(); // whole-map substitution: individual reads are not tracked
+    std::vector<const Vars*> layers;
+    for (; vars;) {
+        layers.push_back(vars);
+        const auto parent = varParents.find(vars);
+        vars = parent != varParents.end() ? parent->second : nullptr;
+    }
+    if (layers.size() == 1)
+        return *layers.front();
+    Vars flat;
+    for (auto it = layers.rbegin(); it != layers.rend(); ++it)
+        for (const auto& [key, value] : **it)
+            flat.insert_or_assign(key, value);
+    return flat;
 }
 
 json::Value Evaluator::Resolve(const LNode& n, const json::Value& v, const Vars* vars) const {
@@ -242,14 +281,17 @@ void Evaluator::ApplyBindings(LNode& n, const std::vector<Collection>& collectio
             }
             const auto* conditionValue = b.Find("binding_condition");
             const std::string_view condition = conditionValue && conditionValue->IsString()
-                ? std::string_view(conditionValue->StringOrEmpty()) : "always";
+                                                   ? std::string_view(conditionValue->StringOrEmpty())
+                                                   : "always";
             const auto* typeValue = b.Find("binding_type");
-            const std::string_view type = typeValue && typeValue->IsString()
-                ? std::string_view(typeValue->StringOrEmpty()) : "global";
+            const std::string_view type =
+                typeValue && typeValue->IsString() ? std::string_view(typeValue->StringOrEmpty()) : "global";
             if (type == "none")
                 continue;
             const bool gated = condition == "visible" || condition == "always_when_visible" ||
                                condition == "visibility_changed";
+            if (condition == "visibility_changed")
+                Volatile(); // depends on the previous evaluation, not only on inputs
             if (gated)
                 hasGated = true;
             if (gated != (pass == 1))
@@ -273,12 +315,20 @@ void Evaluator::ApplyBindings(LNode& n, const std::vector<Collection>& collectio
                 auto& state = services.anim->bindingRecs;
                 std::string key;
                 const std::string temporary = bi < n.src->bindingSignatures.size() ? std::string() : b.Dump();
-                const auto& signature = bi < n.src->bindingSignatures.size() ? n.src->bindingSignatures[bi] : temporary;
+                const auto& signature =
+                    bi < n.src->bindingSignatures.size() ? n.src->bindingSignatures[bi] : temporary;
                 key.reserve(n.instanceKey.size() + signature.size() + 32);
-                key.append(n.instanceKey).append("|binding:").append(std::to_string(bi)).append(":").append(signature);
-                const auto entry = state.size() < 131072 ? state.try_emplace(std::move(key)).first : state.find(key);
+                key.append(n.instanceKey)
+                    .append("|binding:")
+                    .append(std::to_string(bi))
+                    .append(":")
+                    .append(signature);
+                const auto entry =
+                    state.size() < 131072 ? state.try_emplace(std::move(key)).first : state.find(key);
                 if (entry != state.end()) {
                     rec = &entry->second;
+                    if (n.memo)
+                        n.memo->bindingRecs.push_back(rec);
                     rec->ownerKey = n.instanceKey;
                     if (rec->seen != services.anim->epoch) {
                         rec->previousVisible = rec->seen + 1 == services.anim->epoch && rec->visible;
@@ -353,6 +403,7 @@ void Evaluator::ApplyBindings(LNode& n, const std::vector<Collection>& collectio
                 continue;
             }
             if (type == "view") {
+                Volatile(); // the value comes from another control
                 const json::Value* expr = b.Find("source_property_name");
                 const json::Value* target = b.Find("target_property_name");
                 if (!expr || !expr->IsString() || !target || !target->IsString())
@@ -436,7 +487,7 @@ void Evaluator::ApplyBindings(LNode& n, const std::vector<Collection>& collectio
 
                 ExprEnv env;
                 env.binding = [&](const std::string& nm, json::Value& out) {
-                    if (row >= 0 && data.CollectionValue(rowCollection, row, nm, out))
+                    if (row >= 0 && CollectionValue(rowCollection, row, nm, out))
                         return true;
                     return Lookup(n, nm, vars, out);
                 };
@@ -448,15 +499,15 @@ void Evaluator::ApplyBindings(LNode& n, const std::vector<Collection>& collectio
                 if (have && value.IsString() && value.StringOrEmpty().size() > 1 &&
                     value.StringOrEmpty()[0] == '#') {
                     const std::string named = value.StringOrEmpty();
-                    have = row >= 0 ? data.CollectionValue(rowCollection, row, named, value)
-                                    : Global(named, value);
+                    have =
+                        row >= 0 ? CollectionValue(rowCollection, row, named, value) : Global(named, value);
                 }
             } else if (type == "collection") {
                 const json::Value* c = b.Find("binding_collection_name");
                 const std::string collection = c && c->IsString() ? c->StringOrEmpty() : std::string();
                 for (size_t i = collections.size(); i-- > 0;)
                     if (collections[i].name == collection) {
-                        have = data.CollectionValue(collection, collections[i].index, name, value);
+                        have = CollectionValue(collection, collections[i].index, name, value);
                         break;
                     }
             } else {
@@ -492,6 +543,61 @@ bool Evaluator::Dynamic(const json::Value& v) {
     return false;
 }
 
+namespace {
+// Properties a "#name" entry in the property bag overrides, sorted for binary search: this runs for
+// every bag entry of every control on every layout.
+constexpr std::array<std::string_view, 43> kBagProperties{
+    "allow_clipping",
+    "allow_debug_missing_texture",
+    "alpha",
+    "anchor_from",
+    "anchor_to",
+    "bilinear",
+    "clip_direction",
+    "clip_pixelperfect",
+    "clip_ratio",
+    "clips_children",
+    "color",
+    "enabled",
+    "fill",
+    "font_scale_factor",
+    "font_size",
+    "font_type",
+    "grayscale",
+    "grid_dimensions",
+    "grid_position",
+    "keep_ratio",
+    "layer",
+    "line_padding",
+    "localize",
+    "locked_alpha",
+    "locked_color",
+    "max_size",
+    "min_size",
+    "offset",
+    "orientation",
+    "priority",
+    "propagate_alpha",
+    "shadow",
+    "size",
+    "text",
+    "text_alignment",
+    "texture",
+    "texture_file_system",
+    "use_anchored_offset",
+    "use_child_anchors",
+    "use_priority",
+    "uv",
+    "uv_size",
+    "visible",
+};
+static_assert(std::ranges::is_sorted(kBagProperties));
+
+bool BagOverridesProperty(std::string_view prop) {
+    return std::ranges::binary_search(kBagProperties, prop);
+}
+}
+
 void Evaluator::ResolveProps(LNode& n, const Vars* vars, bool dynamicOnly) {
     if (!dynamicOnly)
         n.p.As<json::Value::Object>().reserve(n.src->props.ObjectOrEmpty().size());
@@ -520,19 +626,7 @@ void Evaluator::ResolveProps(LNode& n, const Vars* vars, bool dynamicOnly) {
                 Dynamic(*declared))
                 continue;
         }
-        if (prop == "texture" || prop == "texture_file_system" || prop == "uv" || prop == "uv_size" ||
-            prop == "color" || prop == "size" || prop == "max_size" || prop == "min_size" ||
-            prop == "enabled" || prop == "keep_ratio" || prop == "fill" || prop == "grayscale" ||
-            prop == "bilinear" || prop == "allow_debug_missing_texture" || prop == "text" ||
-            prop == "layer" || prop == "visible" || prop == "anchor_from" || prop == "anchor_to" ||
-            prop == "clip_ratio" || prop == "font_scale_factor" || prop == "font_size" ||
-            prop == "text_alignment" || prop == "shadow" || prop == "line_padding" ||
-            prop == "locked_color" || prop == "locked_alpha" || prop == "offset" || prop == "alpha" ||
-            prop == "clips_children" || prop == "allow_clipping" || prop == "clip_direction" ||
-            prop == "clip_pixelperfect" || prop == "propagate_alpha" || prop == "orientation" ||
-            prop == "grid_dimensions" || prop == "grid_position" || prop == "font_type" ||
-            prop == "localize" || prop == "priority" || prop == "use_priority" ||
-            prop == "use_child_anchors" || prop == "use_anchored_offset")
+        if (BagOverridesProperty(prop))
             n.p.Set(prop, value);
     }
 }

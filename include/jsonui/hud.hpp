@@ -51,6 +51,14 @@ struct hud_state {
     std::vector<mob_effect> effects;
     std::optional<mount_state> vehicle;
     float vignette = 0; // 0..1 darkness at the edges
+    // Touch controls: progress_indicator_renderer draws the interaction ring around the touch point,
+    // filling with the block-breaking progress; progress bars switch to their touch variant.
+    bool touch = false;
+    bool show_touch_indicator = true, free_aim = false, aiming_bow = false;
+    bool interact_held = false, hit_in_range = false;
+    float break_progress = 0; // 0..1
+    int touch_dpi = 0;
+    float pointer_x = 0, pointer_y = 0; // GUI units
     // Menu content.
     std::string player_name;
     std::optional<std::int64_t> trial_ticks;
