@@ -2,6 +2,7 @@ cmake_minimum_required(VERSION 3.28)
 project(jsonui VERSION 0.1.0 LANGUAGES CXX)
 set(CMAKE_CXX_SCAN_FOR_MODULES OFF)
 option(JSONUI_BUILD_TOOLS "Build pack inspection tool" ${PROJECT_IS_TOP_LEVEL})
+option(JSONUI_BUILD_WEB_PREVIEW "Build the WebAssembly editor (requires Emscripten)" OFF)
 include(cmake/Dependencies.cmake)
 
 add_library(jsonui STATIC
@@ -52,7 +53,6 @@ if(JSONUI_BUILD_TOOLS)
     target_link_libraries(jsonui-example PRIVATE jsonui::jsonui)
 endif()
 
-option(JSONUI_BUILD_WEB_PREVIEW "Build the WebAssembly editor (requires Emscripten)" OFF)
 if(JSONUI_BUILD_WEB_PREVIEW)
     include(cmake/WebPreview.cmake)
 endif()

@@ -6,6 +6,7 @@ import { createServer } from 'node:http';
 import { readFile } from 'node:fs/promises';
 import { extname, resolve, sep } from 'node:path';
 import { observeBrowser, waitPreview, previewDiagnostics } from './browser-checks.mjs';
+import { runtimeAssetFixtures } from './browser-assets.mjs';
 
 const root = resolve(process.argv[2] || 'build-web/site');
 const shot = process.argv[3];
@@ -47,13 +48,13 @@ let browser, page, messages = [];
 try {
     browser = await chromium.launch({ args: ['--no-sandbox'], ...(process.env.CHROME_PATH ? { executablePath: process.env.CHROME_PATH } : {}) });
     const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
-    await context.route('**/*', route => route.request().url().startsWith(origin + '/') ? route.continue() : route.abort());
+    await (await runtimeAssetFixtures()).route(context, origin);
     page = await context.newPage();
     const errors = [];
     messages = observeBrowser(page, origin, errors);
     page.setDefaultTimeout(90000);
     await page.goto(origin);
-    // Wait for the bundled vanilla templates; importing them recompiles the document.
+    // Wait for runtime vanilla templates; importing them recompiles the document.
     await waitPreview(page, messages, 'Interaction test startup', { entry: 'preview.main', templates: 1001, glyphs: 1 });
     await page.locator('#open-json').setInputFiles({ name: 'interact.json', mimeType: 'application/json', buffer: Buffer.from(JSON.stringify(doc)) });
     await waitPreview(page, messages, 'Interaction test document', { entry: 'interact.main', glyphs: 1 });

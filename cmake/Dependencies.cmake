@@ -12,7 +12,12 @@ FetchContent_MakeAvailable(stb font8x8)
 
 # Fallback fonts matching the game's own font sources: Bedrock's glyph_XX pages are GNU Unifont
 # renders and its smooth font pages are generated from Noto Sans. Packs that ship font/ win.
-option(JSONUI_DOWNLOAD_FONTS "Download GNU Unifont and Noto Sans as fallback fonts" ON)
+if(JSONUI_BUILD_WEB_PREVIEW)
+    set(jsonui_font_default OFF)
+else()
+    set(jsonui_font_default ON)
+endif()
+option(JSONUI_DOWNLOAD_FONTS "Download GNU Unifont and Noto Sans for native fallback fonts" ${jsonui_font_default})
 set(JSONUI_FONT_DIR "${CMAKE_BINARY_DIR}/fonts" CACHE PATH "Directory receiving the fallback fonts")
 if(JSONUI_DOWNLOAD_FONTS)
     set(unifont_version 15.1.01)

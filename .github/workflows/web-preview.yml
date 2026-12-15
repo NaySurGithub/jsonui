@@ -22,10 +22,10 @@ jobs:
         with:
           version: '4.0.23'
           actions-cache-folder: emsdk-cache
-      - name: Build preview (engine, CPU rasterizer, fallback fonts)
+      - name: Build preview (engine and CPU rasterizer)
         run: |
           emcmake cmake -S . -B build-web -G Ninja -DCMAKE_BUILD_TYPE=Release \
-            -DJSONUI_BUILD_WEB_PREVIEW=ON -DJSONUI_BUILD_TOOLS=OFF
+            -DJSONUI_BUILD_WEB_PREVIEW=ON -DJSONUI_BUILD_TOOLS=OFF -DJSONUI_DOWNLOAD_FONTS=OFF
           cmake --build build-web --parallel 2
       - uses: actions/setup-node@v4
         with:
@@ -45,15 +45,25 @@ jobs:
           test -s build-web/site/jsonui-preview.wasm
           test -s build-web/site/jsonui-preview.js
           test -s build-web/site/index.html
+          test ! -e build-web/site/vanilla-ui.zip
           node --input-type=module --check < build-web/site/preview.js
           node --input-type=module --check < build-web/site/editor.js
           node --input-type=module --check < build-web/site/zip.js
           node --input-type=module --check < build-web/site/fonts.js
           node --input-type=module --check < build-web/site/language.js
           node --input-type=module --check < build-web/site/monaco-editor.js
-          node --test tools/preview/tests/*.test.mjs
+          git -C samples-index checkout HEAD -- resource_pack/ui
+          python3 - <<'PYCODE'
+          from pathlib import Path
+          from zipfile import ZipFile, ZIP_DEFLATED
+          root = Path('samples-index/resource_pack')
+          with ZipFile('bedrock-ui-test.zip', 'w', ZIP_DEFLATED) as archive:
+              for path in sorted((root / 'ui').rglob('*.json')):
+                  archive.write(path, path.relative_to(root))
+          PYCODE
+          echo "JSONUI_CORPUS_ZIP=$PWD/bedrock-ui-test.zip" >> "$GITHUB_ENV"
+          JSONUI_CORPUS_ZIP="$PWD/bedrock-ui-test.zip" node --test tools/preview/tests/*.test.mjs
           cp LICENSE build-web/site/LICENSE-jsonui.txt
-          cp build-web/fonts/LICENSE-*.txt build-web/site/
           printf '{"jsonui":"%s"}\n' "$GITHUB_SHA" > build-web/site/version.json
       - name: Smoke-test the assembled preview in Chromium
         run: |

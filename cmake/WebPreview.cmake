@@ -13,26 +13,13 @@ target_link_options(jsonui-preview PRIVATE
     # Emscripten >= 4.0.7 no longer exports heap views by default. The JS
     # CPU renderer reads its RGBA framebuffer through HEAPU8 after each render.
     "-sEXPORTED_RUNTIME_METHODS=['FS','ccall','stringToUTF8','HEAPU8']" "-sEXPORTED_FUNCTIONS=['_main','_malloc','_free']"
-    "SHELL:--preload-file ${CMAKE_CURRENT_SOURCE_DIR}/examples/demo@/demo"
-    "SHELL:--preload-file ${JSONUI_FONT_DIR}/unifont.hex@/fonts/unifont.hex"
-    "SHELL:--preload-file ${JSONUI_FONT_DIR}/NotoSans.ttf@/fonts/NotoSans.ttf")
+    "SHELL:--preload-file ${CMAKE_CURRENT_SOURCE_DIR}/examples/demo@/demo")
 target_compile_definitions(jsonui PRIVATE JSONUI_WEB_FONT_DIR="/fonts")
 set_target_properties(jsonui-preview PROPERTIES SUFFIX ".js" RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/site")
 # Refresh web sources even if only JS/CSS changed and the executable does not relink.
 add_custom_target(jsonui-preview-web-assets
+    COMMAND ${CMAKE_COMMAND} -E rm -f "${CMAKE_BINARY_DIR}/site/vanilla-ui.zip" "${CMAKE_BINARY_DIR}/site/preview-config.js"
     COMMAND ${CMAKE_COMMAND} -E copy_directory
         "${CMAKE_CURRENT_SOURCE_DIR}/tools/preview/web" "${CMAKE_BINARY_DIR}/site"
     VERBATIM)
 add_dependencies(jsonui-preview jsonui-preview-web-assets)
-# Optional local UI archive; this source bundle includes the supplied JSON-only fixture.
-set(JSONUI_PREVIEW_UI_ARCHIVE "${CMAKE_CURRENT_SOURCE_DIR}/tools/preview/assets/vanilla-ui.zip" CACHE FILEPATH "Local UI ZIP to preload in the editor (empty disables)")
-file(MAKE_DIRECTORY "${CMAKE_BINARY_DIR}/site")
-if(JSONUI_PREVIEW_UI_ARCHIVE)
-    if(NOT EXISTS "${JSONUI_PREVIEW_UI_ARCHIVE}")
-        message(FATAL_ERROR "JSONUI_PREVIEW_UI_ARCHIVE does not exist")
-    endif()
-    configure_file("${JSONUI_PREVIEW_UI_ARCHIVE}" "${CMAKE_BINARY_DIR}/site/vanilla-ui.zip" COPYONLY)
-    file(WRITE "${CMAKE_BINARY_DIR}/site/preview-config.js" "export const localUiArchive = true;\n")
-else()
-    file(WRITE "${CMAKE_BINARY_DIR}/site/preview-config.js" "export const localUiArchive = false;\n")
-endif()

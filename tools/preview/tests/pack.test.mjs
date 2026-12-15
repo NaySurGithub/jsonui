@@ -32,8 +32,8 @@ test('JSONC metadata preserves literal slashes and exposes inherited controls', 
     assert.equal(data.$pocket_screen,undefined);
     assert.equal(data['#title'],'Example');
 });
-test('supplied Bedrock archive imports and its registry resolves', async () => {
-    const zip = zipReader(new Uint8Array(await readFile(process.env.JSONUI_CORPUS_ZIP || new URL('../assets/vanilla-ui.zip', import.meta.url))));
+test('external Bedrock archive imports and its registry resolves', { skip: !process.env.JSONUI_CORPUS_ZIP }, async () => {
+    const zip = zipReader(new Uint8Array(await readFile(process.env.JSONUI_CORPUS_ZIP)));
     const files = packEntries(zip.names.filter(name => !name.endsWith('/')).map(name => ({name, size:zip.size(name)})), 'ui.zip');
     assert.ok(files.length > 190);
     const byPath = new Map(files.map(e => [e.path,e.name]));

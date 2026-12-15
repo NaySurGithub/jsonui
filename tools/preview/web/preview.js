@@ -5,6 +5,7 @@ import { createMonacoEditor } from './monaco-editor.js';
 import { packEntries, validRelative, previewRaster, caseIndex, casePath } from './pack-import.js';
 import { hostPayload, platformForProfile } from './preview-data.js';
 import { createWasmBridge, createFrameReader } from './wasm-bridge.js';
+import { runtimeFontPlan, fontResourcePath, needsMinecraftBitmap, bitmapProviders, javaFontVersion, javaFontCache, notoFontUrl, isSaveShortcut } from './runtime-assets.js';
 const $ = id => document.getElementById(id);
 const surface = $('surface');
 const stage = $('stage');
@@ -49,19 +50,19 @@ const fail = () => {
 const bitmapCache = new Map();
 const pending = new Map();
 const downloads = new Map();
-let fontFallbackTask;
+let fontFallbackTask, assetPreparationTask;
 let fontDescription = 'Built-in fallback bitmap font';
 let currentPlatform = '';
 let manifest, assetPaths = new Set(), assetCase = new Map(), roots = [], definitionRoots = [], definitions = [];
 let playing = true, dirty = true, selected = '', busy = false;
-let indexTask, fontTask, vanillaTask;
+let indexTask, vanillaTask;
 const uiFiles = new Map();
 let virtualWidth = 960, virtualHeight = 540;
 const localTextures = new Set();
 let lastDpr = window.devicePixelRatio || 1;
 let lastTime = 0, frame = null, serial = 0;
 let documentName = 'New document', sourceDirty = false, compileTimer = 0, compileError = '', runtimeError = '';
-let packDiagnostics = [];
+let packDiagnostics = [], assetDiagnostics = [];
 let manuallySelected = '';
 let currentNamespace = '';
 let editingNow = false, lastBlink = 0;
@@ -92,7 +93,7 @@ async function cachedFetch(url) {
     const cached = cache && await cache.match(url).catch(() => null);
     if (cached)
         return cached;
-    const response = await fetch(url, { credentials: 'omit' });
+    const response = await fetch(url, { credentials: 'omit', signal: AbortSignal.timeout?.(30000) });
     if (!response.ok)
         throw Error(`${response.status}: ${url}`);
     if (cache)
@@ -113,7 +114,10 @@ async function vanillaFile(path) {
     const task = (async () => {
         const url = `https://raw.githubusercontent.com/${manifest.repository}/${manifest.ref}/resource_pack/${path.split('/').map(encodeURIComponent).join('/')}`;
         const response = await cachedFetch(url);
-        write(`/vanilla/${path}`, new Uint8Array(await response.arrayBuffer()));
+        const bytes = new Uint8Array(await response.arrayBuffer());
+        write(`/vanilla/${path}`, bytes);
+        const canonical = fontResourcePath(path);
+        if (canonical && canonical !== path) write(`/vanilla/${canonical}`, bytes);
         return true;
     })();
     downloads.set(path, task);
@@ -130,7 +134,7 @@ async function ensureAssetIndex() {
         return manifest;
     if (!indexTask) {
         indexTask = (async () => {
-            const response = await fetch('assets-manifest.json');
+            const response = await fetch('assets-manifest.json', { signal: AbortSignal.timeout?.(30000) });
             if (!response.ok)
                 throw Error('Minecraft asset index is unavailable');
             const index = await response.json();
@@ -168,36 +172,60 @@ async function fetchVanillaFiles(wanted, progress) {
     return failed;
 }
 
+function hasPrimaryBitmap() {
+    return !!fontAsset(['font/default8.png', 'font/default8.tga', 'texts/en_US/font/default8.png', 'texts/en_US/font/default8.tga']);
+}
+
+// Optional font resources must never hold startup or template loading hostage.
+// Fetch the primary bitmap first, then other pages/languages in the background.
 async function prepareAssets() {
-    if (!fontTask) {
-        fontTask = (async () => {
+    if (assetPreparationTask) return assetPreparationTask;
+    assetPreparationTask = (async () => {
+        let plan = { primary: [], additional: [], language: [] }, failed = 0;
+        try {
             await ensureAssetIndex();
-            const wanted = [...assetPaths].filter(path =>
-                /^(?:texts\/(?:en_US|en_GB)\/)?font\/.+\.(?:ttf|otf|png|json|fontdata|dat)$/i.test(path) ||
-                path === 'texts/en_US.lang' || path === 'texts/en_GB.lang');
-            const failed = await fetchVanillaFiles(wanted, (done, total) =>
-                assetStatus(`Loading fonts and text: ${done}/${total}`));
+            plan = runtimeFontPlan(assetPaths);
+            failed += await fetchVanillaFiles(plan.primary, () => {});
+            loadFonts();
+        } catch (error) {
+            assetDiagnostics.push(`Bedrock font index: ${error.message}`);
+        }
+        if (engineStopped) return;
+        const fallback = needsMinecraftBitmap(hasPrimaryBitmap()) ? (async () => {
+            assetStatus('Fetching Minecraft bitmap fonts...');
+            try { await downloadFonts(); }
+            catch (error) { assetDiagnostics.push(`Minecraft font download failed: ${error.message}`); }
+        })() : Promise.resolve();
+        const extra = (async () => {
+            failed += await fetchVanillaFiles([...plan.additional, ...plan.language], (done, total) => {
+                if (hasPrimaryBitmap()) assetStatus(`Loading additional fonts and text: ${done}/${total}`);
+            });
+            if (engineStopped) return;
             call('refresh_language', null);
             loadFonts();
-            if (fontDescription.startsWith('Built-in') && !lowMemoryDevice) {
-                assetStatus('Bedrock font pages unavailable · fetching Java bitmap glyphs...');
-                await downloadFonts().catch(error => {
-                    packDiagnostics.push(`Minecraft font download failed: ${error.message}`);
-                    updateDiagnostics();
-                });
+            // Smooth faces are optional and downloaded, not embedded in WASM.
+            if (!fontAsset(['font/smooth/smooth_00.png', 'font/smooth/smooth_00.tga'])) {
+                try {
+                    if (!fs.analyzePath('/fonts/NotoSans.ttf').exists)
+                        write('/fonts/NotoSans.ttf', new Uint8Array(await (await cachedFetch(notoFontUrl)).arrayBuffer()));
+                    loadFonts();
+                } catch (error) { console.warn('Optional smooth font:', error); }
             }
-            assetStatus(`${fontDescription} · textures loaded as needed`);
-            if (failed)
-                fontTask = undefined;
-        })().catch(async error => {
-            if (fontDescription.startsWith('Built-in') && !lowMemoryDevice)
-                await downloadFonts().catch(fontError => console.warn(fontError));
-            assetStatus(`${fontDescription} · asset index unavailable`);
-            console.warn(error);
-            fontTask = undefined;
-        });
-    }
-    return fontTask;
+        })();
+        const results = await Promise.allSettled([fallback, extra]);
+        for (const result of results) if (result.status === 'rejected') assetDiagnostics.push(`Runtime font assets: ${result.reason?.message || result.reason}`);
+        if (engineStopped) return;
+        loadFonts();
+        assetStatus(`${fontDescription} · textures loaded as needed${failed ? ` · ${failed} assets unavailable` : ''}`);
+        updateDiagnostics();
+    })().catch(error => {
+        if (!engineStopped) {
+            assetDiagnostics.push(`Runtime font assets: ${error.message}`);
+            assetStatus(`${fontDescription} · optional assets unavailable`);
+            updateDiagnostics();
+        }
+    }).finally(() => { assetPreparationTask = undefined; });
+    return assetPreparationTask;
 }
 
 async function downloadVanilla() {
@@ -299,6 +327,8 @@ async function addPack(entries, name) {
         if (total > 256 * 1024 * 1024)
             throw Error('Pack exceeds the 256 MiB preview limit');
         write(`${pack}/${relative}`, data);
+        const canonical = fontResourcePath(relative);
+        if (canonical && canonical !== relative) write(`${pack}/${canonical}`, data);
         if (/^ui\/.*\.json$/i.test(relative))
             documents.push(relative);
         if (/^textures\/.*\.(png|tga)$/i.test(relative))
@@ -373,6 +403,8 @@ function updateDiagnostics() {
         messages.push('Unresolved variables:\n' + frame.unresolved.slice(0, 60).join('\n'));
     if (packDiagnostics.length)
         messages.push('Resource packs:\n' + packDiagnostics.slice(0, 40).join('\n'));
+    if (assetDiagnostics.length)
+        messages.push('Runtime assets:\n' + assetDiagnostics.slice(-20).join('\n'));
     if (remoteFailures.size)
         messages.push('Unavailable textures:\n' + [...remoteFailures].slice(0, 40).join('\n'));
     diag(messages.join('\n\n') || 'No errors.');
@@ -483,6 +515,7 @@ function load() {
         return option;
     }));
     status(definitions.length ? `${definitions.length} templates loaded` : 'Standalone editor');
+    loadFonts();
     if (sourceEditor.value.trim())
         compileDocument();
     updateDiagnostics();
@@ -675,7 +708,13 @@ function fontAsset(names) {
 // ascii_sga.png, font_metadata.json, emoticons.json, smooth/*, TrueType files).
 function loadFonts() {
     if (engineStopped) return fontDescription;
-    fontDescription = call('reload_fonts', 'string') || fontDescription;
+    const description = call('reload_fonts', 'string') || fontDescription;
+    const primary = fontAsset(['font/default8.png', 'font/default8.tga', 'texts/en_US/font/default8.png', 'texts/en_US/font/default8.tga']);
+    fontDescription = primary?.startsWith('/vanilla/') ? `Minecraft Bedrock bitmap · ${description}` :
+        primary?.startsWith('/javafont/') ? `Minecraft Java bitmap (Bedrock layout) · ${description}` :
+        primary ? `Resource pack bitmap · ${description}` : description;
+    $('font-state').textContent = fontDescription;
+    $('font-state').title = fontDescription;
     dirty = true;
     return fontDescription;
 }
@@ -692,22 +731,46 @@ async function downloadFonts() {
     if (fontFallbackTask)
         return fontFallbackTask;
     fontFallbackTask = (async () => {
-        const manifest = await (await cachedFetch('https://piston-meta.mojang.com/mc/game/version_manifest_v2.json')).json();
-        const latest = manifest.versions.find(version => version.id === manifest.latest.release);
-        const version = await (await cachedFetch(latest.url)).json();
-        const client = version.downloads.client;
+        const cache = globalThis.caches ? await caches.open(javaFontCache).catch(() => null) : null;
+        const key = name => new URL(`./runtime-font-cache/${name}`, location.href).href;
+        const install = async (sheet, page0, unicode) => {
+            if (engineStopped) return;
+            write('/javafont/font/default8.png', sheet);
+            write('/javafont/font/glyph_00.png', page0);
+            if (unicode) write('/fonts/unifont.hex', unicode);
+            loadFonts();
+            invalidate();
+        };
+        if (cache) {
+            const [sheet, page, unicode] = await Promise.all(['default8.png', 'glyph_00.png', 'unifont.hex'].map(name => cache.match(key(name)).catch(() => null)));
+            if (sheet && page) {
+                await install(new Uint8Array(await sheet.arrayBuffer()), new Uint8Array(await page.arrayBuffer()), unicode ? new Uint8Array(await unicode.arrayBuffer()) : null);
+                return;
+            }
+        }
+        const manifestResponse = await fetch('https://piston-meta.mojang.com/mc/game/version_manifest_v2.json', { credentials: 'omit', signal: AbortSignal.timeout?.(30000) });
+        if (!manifestResponse.ok) throw Error(`Minecraft version manifest: ${manifestResponse.status}`);
+        const manifest = await manifestResponse.json();
+        // A known release keeps mobile downloads bounded and its bitmap layout stable.
+        const entry = manifest.versions.find(version => version.id === javaFontVersion);
+        if (!entry) throw Error(`Minecraft ${javaFontVersion} metadata unavailable`);
+        const version = await (await cachedFetch(entry.url)).json();
+        const client = version.downloads?.client;
+        if (!client || !Number.isSafeInteger(client.size) || client.size < 1 || !/^[a-f0-9]{40}$/.test(client.sha1) || !/^https:\/\//.test(client.url))
+            throw Error('Invalid Minecraft client metadata');
         if (client.size > 150 * 1024 * 1024)
             throw Error('Client download exceeds limit');
-        const data = new Uint8Array(await (await cachedFetch(client.url)).arrayBuffer());
+        const response = await fetch(client.url, { credentials: 'omit', signal: AbortSignal.timeout?.(120000) });
+        if (!response.ok) throw Error(`Minecraft client download: ${response.status}`);
+        const data = new Uint8Array(await response.arrayBuffer());
+        if (data.length !== client.size) throw Error('Minecraft client download size mismatch');
         const digest = Array.from(new Uint8Array(await crypto.subtle.digest('SHA-1', data)), byte =>
             byte.toString(16).padStart(2, '0')).join('');
         if (digest !== client.sha1)
             throw Error('Client download checksum mismatch');
         const zip = zipReader(data);
-        const providerPath = 'assets/minecraft/font/include/default.json';
-        if (!zip.names.includes(providerPath))
-            throw Error('Minecraft bitmap font definitions unavailable');
-        const providers = JSON.parse(new TextDecoder().decode(await zip.read(providerPath))).providers;
+        const providers = await bitmapProviders(zip);
+        if (!providers.length) throw Error('Minecraft bitmap font definitions unavailable');
         const sheet = Object.assign(document.createElement('canvas'), { width: 128, height: 128 });
         const page0 = Object.assign(document.createElement('canvas'), { width: 128, height: 128 });
         const sheetContext = sheet.getContext('2d'), pageContext = page0.getContext('2d');
@@ -724,8 +787,10 @@ async function downloadFonts() {
             const bitmap = await createImageBitmap(new Blob([await zip.read(name)], { type: 'image/png' }));
             const rows = provider.chars.map(row => Array.from(row));
             const columns = rows[0]?.length || 0;
-            if (!columns || bitmap.width / columns !== 8 || bitmap.height / rows.length !== 8)
+            if (!columns || rows.some(row => row.length !== columns) || bitmap.width / columns !== 8 || bitmap.height / rows.length !== 8) {
+                bitmap.close();
                 continue;
+            }
             for (let r = 0; r < rows.length; ++r)
                 for (let c = 0; c < columns; ++c) {
                     const char = rows[r][c];
@@ -742,17 +807,26 @@ async function downloadFonts() {
                         placedPage.add(code);
                     }
                 }
+            bitmap.close();
         }
-        if (!glyphs)
-            throw Error('No usable Minecraft font glyphs were found');
-        write('/javafont/font/default8.png', await pngBytes(sheet));
-        write('/javafont/font/glyph_00.png', await pngBytes(page0));
-        if (!roots.includes('/javafont'))
-            roots.push('/javafont');
-        load();
-        loadFonts();
-        invalidate();
-        assetStatus(`Java Edition glyphs in Bedrock sheets · ${fontDescription}`);
+        if (glyphs < 94 || Array.from({ length: 94 }, (_, i) => cells.get(String.fromCharCode(i + 33))).some(cell => !placed.has(cell)))
+            throw Error('Incomplete Minecraft ASCII glyph sheet');
+        const sheetBytes = await pngBytes(sheet), pageBytes = await pngBytes(page0);
+        let unicode = null;
+        // Newer Java releases provide the original Unicode glyph data as a nested ZIP.
+        const unicodeName = zip.names.find(name => /(?:^|\/)unifont_all_no_pua[^/]*\.zip$/i.test(name));
+        if (unicodeName) {
+            try {
+                const unicodeZip = zipReader(await zip.read(unicodeName));
+                const hex = unicodeZip.names.find(name => /\.hex$/i.test(name));
+                if (hex) unicode = await unicodeZip.read(hex);
+            } catch (error) { console.warn('Optional Minecraft Unicode font:', error); }
+        }
+        await install(sheetBytes, pageBytes, unicode);
+        if (cache) {
+            await Promise.all([['default8.png', sheetBytes], ['glyph_00.png', pageBytes], ['unifont.hex', unicode]].filter(([, bytes]) => bytes)
+                .map(([name, bytes]) => cache.put(key(name), new Response(bytes)).catch(() => {})));
+        }
     })().catch(error => {
         fontFallbackTask = undefined;
         throw error;
@@ -1125,7 +1199,7 @@ const starter = {
 };
 
 $('asset-retry').onclick = () => {
-    fontTask = undefined;
+    assetDiagnostics = [];
     remoteFailures.clear();
     invalidate();
     void prepareAssets();
@@ -1139,7 +1213,8 @@ $('font-files').onchange = event => run(async () => {
             throw Error(`Font ${file.name} exceeds 32 MiB`);
         // Smooth MSDF pages live under font/smooth/ in the vanilla pack.
         const folder = /^smooth_[0-9a-f]{2}\.|^remapping\.dat$/i.test(file.name) ? 'font/smooth' : 'font';
-        write(`/custom/${folder}/${file.name}`, new Uint8Array(await file.arrayBuffer()));
+        const relative = `${folder}/${file.name}`;
+        write(`/custom/${fontResourcePath(relative) || relative}`, new Uint8Array(await file.arrayBuffer()));
     }
     loadFonts();
     assetStatus(fontDescription);
@@ -1194,7 +1269,7 @@ $('open-json').onchange = event => run(async () => {
     }
     event.target.value = '';
 });
-$('save').onclick = () => {
+function saveDocument() {
     const url = URL.createObjectURL(new Blob([sourceEditor.value], { type: 'application/json' }));
     const link = document.createElement('a');
     link.href = url;
@@ -1202,7 +1277,15 @@ $('save').onclick = () => {
     link.click();
     setTimeout(() => URL.revokeObjectURL(url), 1000);
     sourceDirty = false;
-};
+}
+$('save').onclick = saveDocument;
+// Capture before Monaco, the textarea, or the browser's native Save Page action.
+window.addEventListener('keydown', event => {
+    if (!isSaveShortcut(event) || !$('source-editor').contains(event.target)) return;
+    event.preventDefault();
+    event.stopPropagation();
+    if (!event.repeat) saveDocument();
+}, true);
 $('search').oninput = filter;
 $('controls').onchange = () => {
     $('open-template').disabled = $('insert-template').disabled = !$('controls').value;
@@ -1297,27 +1380,11 @@ resizeViewport();
 document.addEventListener('visibilitychange', fitCanvas);
 new ResizeObserver(fitCanvas).observe(stage);
 window.addEventListener('resize', fitCanvas);
-roots = ['/custom', '/vanilla', '/demo'];
+roots = ['/custom', '/vanilla', '/javafont', '/demo'];
 // Source editing is independent of the WASM module and optional assets. Seed the
 // document before awaiting anything that might fail (including the module import).
 setAssetControls(false);
 setDocument(JSON.stringify(starter, null, 4), 'untitled.json', 'preview.main');
-async function initialTemplates() {
-    const config = await import('./preview-config.js').catch(() => ({ localUiArchive: false }));
-    if (config.localUiArchive) {
-        try {
-            const response = await fetch('./vanilla-ui.zip');
-            if (!response.ok) throw Error(`Local UI archive: ${response.status}`);
-            await openArchive(new File([await response.blob()], 'vanilla-ui.zip'));
-            return;
-        } catch (error) {
-            if (engineStopped) return;
-            packDiagnostics.push(error.message);
-            updateDiagnostics();
-        }
-    }
-    await downloadVanilla();
-}
 async function startEngine() {
     try {
         const { default: createModule } = await import('./jsonui-preview.js');
@@ -1329,6 +1396,7 @@ async function startEngine() {
             throw Error('WebAssembly filesystem export missing; rebuild the preview.');
         fs.mkdirTree('/custom');
         fs.mkdirTree('/vanilla');
+        fs.mkdirTree('/javafont');
         engineStopped = false;
         engineStarting = false;
         load();
@@ -1340,7 +1408,7 @@ async function startEngine() {
     }
     // Optional packs/fonts must not stop an otherwise working editor.
     void prepareAssets();
-    void initialTemplates().catch(error => {
+    void downloadVanilla().catch(error => {
         if (engineStopped) return;
         packDiagnostics.push(`Vanilla UI unavailable: ${error.message}. Import a UI ZIP to work offline.`);
         updateDiagnostics();
