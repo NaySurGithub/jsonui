@@ -38,13 +38,19 @@ export function packEntries(entries, folderName = '') {
 }
 
 // Keep the virtual game resolution independent of the browser's physical canvas.
-export function previewRaster(width, height, availableWidth, availableHeight, dpr = 1) {
-    const ratio = Math.max(.01, Math.min(availableWidth / width, availableHeight / height));
+export function previewRaster(width, height, availableWidth, availableHeight, dpr = 1, guiScale = 1, pixelPerfect = false, maxDimension = 4096) {
     dpr = Number.isFinite(dpr) && dpr > 0 ? dpr : 1;
-    const physicalScale = Math.min(ratio * dpr, 4096 / width, 4096 / height);
-    const w = Math.max(1, Math.round(width * physicalScale));
-    const h = Math.max(1, Math.round(height * physicalScale));
-    return { width: w, height: h, cssWidth: w / dpr, cssHeight: h / dpr };
+    guiScale = Number.isFinite(guiScale) && guiScale > 0 ? guiScale : 1;
+    const guiWidth = width / guiScale, guiHeight = height / guiScale;
+    const fit = Math.max(.01, Math.min(availableWidth * dpr / guiWidth, availableHeight * dpr / guiHeight));
+    const maximum = Math.min(maxDimension / guiWidth, maxDimension / guiHeight);
+    // At integer scale all glyph texels and UI pixels have uniform size. Fit mode is optional.
+    const limit = Math.min(fit, maximum);
+    const scale = pixelPerfect && maximum >= 1 ? Math.max(1, Math.floor(limit + 1e-6)) : limit;
+    const w = Math.max(1, Math.round(guiWidth * scale));
+    const h = Math.max(1, Math.round(guiHeight * scale));
+    const display = Math.min(1, fit / scale);
+    return { width: w, height: h, cssWidth: w * display / dpr, cssHeight: h * display / dpr, scale };
 }
 
 // Exact spelling wins. Case fallback must be unique, matching the native asset resolver.

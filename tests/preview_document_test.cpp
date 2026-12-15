@@ -36,6 +36,11 @@ int main(int argc, char** argv) {
         auto inherited = preview::prepare_document(base, R"({"namespace":"test","icon":{"type":"image"},"base":{"type":"screen"},"test_screen@base":{},"animation":{"anim_type":"wait"}})", "preview");
         check(inherited.selected == "test.test_screen", "select inherited named screen before icons");
         check(inherited.entries.size() == 3, "exclude animation from root choices");
+        auto explicit_screen = preview::prepare_document(base, R"({"namespace":"test","helper":{"type":"panel"},"base":{"type":"screen"},"test_screen@base":{},"actual":{"type":"screen"}})", "preview");
+        check(explicit_screen.selected == "test.actual", "prefer explicitly declared non-base screen");
+        auto variable = preview::prepare_document(base, R"({"namespace":"test","root":{"type":"screen","variables":{"requires":true,"$label":"object variables"},"controls":[{"text":{"type":"label","text":"$label"}}]}})", "preview");
+        auto variable_screen = base.create_document(variable.document, variable.selected);
+        check(variable_screen.layout({320,180}).controls.back().text == "object variables", "object-form conditional variable");
         auto selected = preview::prepare_document(base, inherited.document.Dump(), "preview", "test.icon");
         check(selected.selected == "test.icon", "retain explicitly selected preview root");
         auto cycle = preview::prepare_document(base, R"({"a@b":{},"b@a":{},"main":{"type":"screen"}})", "preview");
@@ -65,10 +70,19 @@ int main(int argc, char** argv) {
             auto resolved = base.create_document(copied.document, copied.selected);
             const auto& frame = resolved.layout({480,270});
             check(!frame.controls.empty() && frame.controls.front().type == "screen", "cross-file inherited fragment");
-            for (auto file : {"hud_screen.json", "chest_screen.json", "inventory_screen.json", "ui_common.json"}) {
+            for (auto file : {"hud_screen.json", "chest_screen.json", "inventory_screen.json", "ui_common.json", "in_bed_screen.json", "settings_screen.json"}) {
                 auto other = preview::prepare_document(base, read(pack / "ui" / file), "preview");
                 auto ui = base.create_document(other.document, other.selected);
-                auto& frame = ui.layout({480,270});
+                ui.set_variable("$desktop_screen", value(false));
+                ui.set_variable("$pocket_screen", value(true));
+                ui.set_variable("$touch", value(true));
+                ui.set_variable("$mouse", value(false));
+                for (auto name : {"$left_horizontal_safezone_size", "$right_horizontal_safezone_size", "$top_vertical_safezone_size", "$bottom_vertical_safezone_size"}) ui.set_variable(name, value(0));
+                auto& frame = ui.layout({360,640});
+                if (std::string_view(file) == "hud_screen.json") check(other.selected == "hud.hud_screen", "large HUD chooses actual screen");
+                if (std::string_view(file) == "in_bed_screen.json") check(other.selected == "bed.in_bed_screen", "bed chooses actual screen");
+                if (std::string_view(file) == "settings_screen.json") check(other.selected == "settings.screen_controls_and_settings", "settings chooses actual settings screen");
+                check(frame.controls.front().type == "screen", "real mobile screen root");
                 std::cout << file << " -> " << other.selected << ": " << frame.controls.size() << " visible controls, " << frame.draws.size() << " draws\n";
                 check(!frame.controls.empty(), "real file instantiated");
             }

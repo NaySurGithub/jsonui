@@ -146,6 +146,7 @@ button.primary:hover { background: #cdddf9; }
 }
 .stage:focus-visible { outline: 1px solid var(--accent); }
 .stage canvas { grid-area: 1 / 1; display: block; min-width: 0; min-height: 0; max-width: 100%; max-height: 100%; image-rendering: auto; touch-action: none; }
+.stage[data-pixel-perfect="true"] canvas { image-rendering: pixelated; }
 .stage[data-renderer="software"] #canvas, .stage[data-renderer="conduit"] #surface { visibility: hidden; pointer-events: none; }
 .empty-state { position: absolute; inset: 0; display: grid; place-items: center; text-align: center; padding: 24px; color: #c0c8d5; background: #15181ec9; pointer-events: none; }
 .render-footer { border-bottom: 1px solid var(--border); overflow: hidden; }
@@ -198,3 +199,24 @@ button.primary:hover { background: #cdddf9; }
 
 .fragment-scope { display: inline-flex; gap: 5px; align-items: center; color: var(--muted); font-size: 11px; }
 #fragment-scope { width: 94px; padding: 5px 6px; font: 12px Consolas, monospace; }
+
+/* Native touch editor: no transparent highlight overlay or tiny input fields. */
+body { height: var(--visual-height, 100dvh); }
+.native-editor #source { color: #e1e6ef; -webkit-text-fill-color: currentColor; background: #15181e; font-size: 16px; line-height: 1.5; }
+.native-editor #source::selection { color: #fff; background: #48638f; }
+@media (max-width: 900px), (pointer: coarse) {
+    .header { padding-left: max(10px, env(safe-area-inset-left)); padding-right: max(10px, env(safe-area-inset-right)); }
+    .mobile-nav { display: flex; }
+    .header-separator, #status { display: none; }
+    .workspace { display: flex; padding-bottom: env(safe-area-inset-bottom); }
+    .workspace > * { display: none; flex: 1; }
+    .workspace[data-panel="explorer"] > .explorer, .workspace[data-panel="editor"] > .editor-pane, .workspace[data-panel="preview"] > .preview-pane { display: flex; }
+    .toolbar button, .toolbar select, .toolbar .file-button, .mobile-nav button { min-height: 40px; }
+    .header h1 { font-size: 14px; }
+    .toolbar input:not([type="checkbox"]), .toolbar select, #bindings { font-size: 16px; }
+    .preview-toolbar { max-height: 35%; overflow-y: auto; }
+    .inspector { flex: 0 1 23%; min-height: 90px; }
+    .stage { margin: 5px; }
+    #font-state { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+}
+@media (max-width: 370px) { .header h1 { font-size: 12px; } .mobile-nav { gap: 2px; } .mobile-nav button { padding: 5px; } }

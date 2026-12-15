@@ -166,8 +166,10 @@ class Builder {
             ref.erase(0, 1);
 
         std::vector<Layer> layers;
-        if (!ref.empty())
-            ResolveChain(ref, ns, layers, 0);
+        if (!ref.empty()) {
+            std::unordered_set<std::string> visited;
+            ResolveChain(ref, ns, layers, 0, parentVars, visited);
+        }
         layers.push_back({&overrides, ns});
 
         std::unordered_map<std::string, std::vector<std::pair<std::string, const json::Value*>>> childPatches;
@@ -229,9 +231,8 @@ class Builder {
                 AssignVariable(writable(), member.first, member.second, &chainDefaults);
             }
             if (const json::Value* conditional = layer.json->Find("variables")) {
-                if (!conditional->IsArray())
-                    continue;
-                for (const json::Value& entry : conditional->ArrayOrEmpty()) {
+                const auto entries = conditional->IsObject() ? json::Value::Array{*conditional} : conditional->ArrayOrEmpty();
+                for (const json::Value& entry : entries) {
                     if (!entry.IsObject())
                         continue;
                     bool apply = true;
@@ -556,9 +557,11 @@ class Builder {
     }
 
     void ResolveChain(const std::string& ref, const std::string& currentNs, std::vector<Layer>& out,
-                      int depth) {
-        if (depth > 32)
+                      int depth, const Vars& vars, std::unordered_set<std::string>& visited) {
+        if (depth > 64) {
+            report.missingControls.insert("inheritance depth limit: " + ref);
             return;
+        }
         std::string ns = currentNs;
         std::string name = ref;
         const size_t dot = ref.find('.');
@@ -573,13 +576,23 @@ class Builder {
             report.missingControls.insert(ns + "." + name);
             return;
         }
+        if (!visited.insert(def->ns + "." + name).second) {
+            report.missingControls.insert("cyclic inheritance: " + def->ns + "." + name);
+            return;
+        }
         std::string parent;
         SplitName(def->key, &parent);
         if (!parent.empty()) {
             if (parent[0] == '@')
                 parent.erase(0, 1);
-            if (!parent.contains('$'))
-                ResolveChain(parent, def->ns, out, depth + 1);
+            if (parent.contains('$')) {
+                Vars scope = vars;
+                for (const auto& [key, value] : def->json->ObjectOrEmpty())
+                    if (key.starts_with('$')) AssignVariable(scope, key, value);
+                parent = Sub(json::Value(parent), scope, &report.unresolvedVariables).StringOrEmpty();
+            }
+            if (!parent.empty() && !parent.contains('$'))
+                ResolveChain(parent, def->ns, out, depth + 1, vars, visited);
         }
         out.push_back({def->json, def->ns});
     }

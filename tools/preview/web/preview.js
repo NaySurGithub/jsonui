@@ -6,10 +6,14 @@ import { createMonacoEditor } from './monaco-editor.js';
 import { packEntries, validRelative, previewRaster, caseIndex, casePath } from './pack-import.js';
 import { hostPayload } from './preview-data.js';
 import { localUiArchive } from './preview-config.js';
+import { createWasmBridge } from './wasm-bridge.js';
 const $ = id => document.getElementById(id);
 const canvas = $('canvas');
 const surface = $('surface');
 const stage = $('stage');
+const touchDevice = matchMedia('(pointer: coarse)').matches;
+const nativeEditor = touchDevice;
+const lowMemoryDevice = touchDevice || (navigator.deviceMemory && navigator.deviceMemory <= 4);
 const ctx = surface.getContext('2d', { willReadFrequently: true });
 const status = message => $('status').textContent = message;
 const diag = message => $('diagnostics').textContent = String(message);
@@ -24,7 +28,18 @@ try {
     throw error;
 }
 const fs = module.FS;
-const call = (name, returnType, args = [], values = []) => module.ccall(`jsonui_preview_${name}`, returnType, args, values);
+let engineStopped = false;
+const call = createWasmBridge(module, error => {
+    engineStopped = true;
+    runtimeError = error.message;
+    playing = false;
+    dirty = false;
+    setCompileState(error.message, 'error');
+    status('Engine stopped · your source is still editable');
+    $('empty').textContent = 'The WebAssembly engine stopped. Download your edits and reload the editor.';
+    $('empty').hidden = false;
+    updateDiagnostics();
+});
 const fail = () => {
     throw Error(call('error', 'string') || 'jsonui operation failed');
 };
@@ -46,7 +61,9 @@ const localTextures = new Set();
 let lastDpr = window.devicePixelRatio || 1;
 let lastTime = 0, frame = null, serial = 0;
 let documentName = 'New document', sourceDirty = false, compileTimer = 0, compileError = '', runtimeError = '';
-let packDiagnostics = [], rendererFailures = 0, conduitAvailable = true;
+let packDiagnostics = [], rendererFailures = 0, conduitAvailable = !lowMemoryDevice;
+let manuallySelected = '';
+let currentNamespace = '';
 let pendingPixels = null;
 const remoteFailures = new Set();
 const packNames = new Map([['/demo', 'Example'], ['/vanilla', 'Vanilla'], ['/custom', 'Custom textures']]);
@@ -56,6 +73,7 @@ let sourceEditor = createEditor({
     highlight: $('highlight'),
     lines: $('line-numbers'),
     cursor: $('cursor-position'),
+    native: nativeEditor,
     onChange: () => {
         sourceDirty = true;
         scheduleCompile();
@@ -88,6 +106,7 @@ async function cachedFetch(url) {
     return response;
 }
 function invalidate() {
+    if (engineStopped) return;
     call('invalidate', null);
     dirty = true;
 }
@@ -160,14 +179,14 @@ async function prepareAssets() {
         fontTask = (async () => {
             await ensureAssetIndex();
             const wanted = [...assetPaths].filter(path =>
-                /^(?:font|fonts|textures\/font)\/[^/]+\.(?:ttf|otf|woff2)$/i.test(path) ||
-                /^(?:font|textures\/font)\/(?:default8|glyph_00|ascii)\.png$/i.test(path) ||
+                /^(?:texts\/(?:en_US|en_GB)\/font|font|fonts|textures\/font)\/[^/]+\.(?:ttf|otf|woff2)$/i.test(path) ||
+                /^(?:texts\/(?:en_US|en_GB)\/font|font|fonts|textures\/font)\/(?:default8|glyph_00|ascii|ascii_sga)\.png$/i.test(path) ||
                 path === 'texts/en_US.lang' || path === 'texts/en_GB.lang');
             const failed = await fetchVanillaFiles(wanted, (done, total) =>
                 assetStatus(`Loading fonts and text: ${done}/${total}`));
             call('refresh_language', null);
             await loadFonts();
-            if (!minecraftFonts.ready) {
+            if (!minecraftFonts.ready && !lowMemoryDevice) {
                 assetStatus('Bedrock font unavailable · fetching Java bitmap fallback...');
                 await downloadFonts().catch(error => {
                     packDiagnostics.push(`Minecraft font download failed: ${error.message}`);
@@ -178,7 +197,7 @@ async function prepareAssets() {
             if (failed || !minecraftFonts.ready)
                 fontTask = undefined;
         })().catch(async error => {
-            if (!minecraftFonts.ready)
+            if (!minecraftFonts.ready && !lowMemoryDevice)
                 await downloadFonts().catch(fontError => console.warn(fontError));
             assetStatus(`${minecraftFonts.description} · asset index unavailable`);
             console.warn(error);
@@ -376,12 +395,12 @@ function setEntries(choices, name) {
     $('entry').value = name;
 }
 
-function compileDocument(preferred = selected) {
+function compileDocument(preferred = '') {
     clearTimeout(compileTimer);
     let raw;
     try {
         raw = call('compile', 'string', ['string', 'string', 'string', 'string'],
-            [sourceEditor.value, preferred || '', hostPayload($('bindings').value, $('desktop-defaults').checked), $('fragment-scope').value.trim()]);
+            [sourceEditor.value, preferred || manuallySelected, hostPayload($('bindings').value, $('host-profile').value), $('fragment-scope').value.trim()]);
     } catch (error) {
         compileError = error.message;
         setCompileState(compileError, 'error');
@@ -395,7 +414,10 @@ function compileDocument(preferred = selected) {
         return false;
     }
     const result = JSON.parse(raw);
+    if (currentNamespace !== result.namespace) manuallySelected = '';
+    currentNamespace = result.namespace;
     selected = result.selected;
+    if (manuallySelected && !result.definitions.includes(manuallySelected)) manuallySelected = '';
     $('fragment-scope').value = result.namespace;
     setEntries(result.definitions, selected);
     compileError = '';
@@ -418,6 +440,8 @@ function scheduleCompile() {
 
 function setDocument(text, name, preferred = '') {
     clearTimeout(compileTimer);
+    manuallySelected = '';
+    currentNamespace = '';
     documentName = name;
     $('document-name').textContent = name;
     $('document-name').title = name;
@@ -512,7 +536,7 @@ function apply() {
     if (!selected || $('compile-state').dataset.state === 'error' || $('compile-state').dataset.state === 'pending')
         return compileDocument();
     let payload;
-    try { payload = hostPayload($('bindings').value, $('desktop-defaults').checked); }
+    try { payload = hostPayload($('bindings').value, $('host-profile').value); }
     catch (error) {
         compileError = error.message;
         setCompileState(compileError, 'error');
@@ -747,7 +771,7 @@ async function downloadFonts() {
 }
 
 module.measureUiText = (text, scale, font) => minecraftFonts.layout(ctx, text, scale, font, '#ffffff').width;
-module.uiLineHeight = (scale, font) => (font === 1 ? 11 : 9) * scale;
+module.uiLineHeight = (scale, font) => (font === 1 ? 11 : 10) * scale;
 
 function rgb(color) {
     const c = Array.isArray(color) ? color : [1, 1, 1, 1];
@@ -762,18 +786,19 @@ function text(node) {
     const scale = (Number.isFinite(factor) ? Math.max(0, Math.min(factor, 64)) : 1) * ({ small: .5, large: 2, extra_large: 4 }[p.font_size] || 1);
     if (scale <= 0) return;
     const lh = module.uiLineHeight(scale, font);
-    const padding = Number.isFinite(Number(p.line_padding)) ? Number(p.line_padding) : 0;
+    const padding = (Number.isFinite(Number(p.line_padding)) ? Number(p.line_padding) : 0) * scale;
     const color = '#' + rgb(p.color).map(c => c.toString(16).padStart(2, '0')).join('');
     const lines = node.lines?.length ? node.lines : String(node.text || '').split('\n');
     const state = { color, bold: false, italic: false, obfuscated: false };
+    const options = { ignoreColors: !!p.ignore_color_codes, showSymbol: !!p.show_formatting_symbol };
     let top = y;
-    const blockHeight = lh * lines.length + padding * Math.max(0, lines.length - 1);
+    const blockHeight = 8 * scale + padding + (lh + padding) * Math.max(0, lines.length - 1);
     if (p.text_vertical_alignment === 'center')
         top += (h - blockHeight) / 2;
     else if (p.text_vertical_alignment === 'bottom')
         top += h - blockHeight;
     for (const line of lines) {
-        const layout = minecraftFonts.layout(ctx, line, scale, font, color, state);
+        const layout = minecraftFonts.layout(ctx, line, scale, font, color, state, options);
         let left = x;
         if (p.text_alignment === 'center')
             left += (w - layout.width) / 2;
@@ -806,7 +831,7 @@ function setRenderer(name, detail) {
 
 function present(width, height) {
     if (!conduitAvailable) {
-        setRenderer('software', 'Canvas fallback · jsonui layout');
+        setRenderer('software', lowMemoryDevice ? 'Canvas · mobile rendering' : 'Canvas fallback · jsonui layout');
         return;
     }
     try {
@@ -862,15 +887,17 @@ function placeholder(node, label) {
 }
 
 function paint(scene, width, height, guiScale) {
+    if (stage.clientWidth < 2 || stage.clientHeight < 2) return;
     virtualWidth = width;
     virtualHeight = height;
-    const raster = previewRaster(width, height, stage.clientWidth, stage.clientHeight, window.devicePixelRatio || 1);
+    const raster = previewRaster(width, height, stage.clientWidth, stage.clientHeight, window.devicePixelRatio || 1, guiScale, $('pixel-perfect').checked, lowMemoryDevice ? 2048 : 4096);
     if (surface.width !== raster.width || surface.height !== raster.height) {
         surface.width = raster.width;
         surface.height = raster.height;
     }
     sizeCanvas(raster);
-    ctx.setTransform(guiScale * raster.width / width, 0, 0, guiScale * raster.height / height, 0, 0);
+    stage.dataset.pixelPerfect = $('pixel-perfect').checked ? 'true' : 'false';
+    ctx.setTransform(raster.scale, 0, 0, raster.scale, 0, 0);
     ctx.globalAlpha = 1;
     ctx.fillStyle = '#23262d';
     ctx.fillRect(0, 0, width / guiScale, height / guiScale);
@@ -961,7 +988,7 @@ function tick(now) {
     requestAnimationFrame(tick);
     const dt = lastTime ? Math.min(.25, (now - lastTime) / 1000) : 0;
     lastTime = now;
-    if (!selected || busy)
+    if (engineStopped || !selected || busy || stage.clientWidth < 2 || stage.clientHeight < 2 || document.hidden)
         return;
     const dpr = window.devicePixelRatio || 1;
     if (dpr !== lastDpr) { lastDpr = dpr; dirty = true; }
@@ -1007,6 +1034,7 @@ function point(event) {
         (event.clientY - rect.top) * virtualHeight / Math.max(1, rect.height) / scale];
 }
 const editor = $('text-input');
+const touchPointers = new Map();
 let composing = false;
 function syncTextFocus() {
     if (call('text_focus', 'number')) {
@@ -1020,11 +1048,33 @@ function syncTextFocus() {
 for (const [name, phase] of [['pointerdown', 0], ['pointerup', 1], ['pointercancel', 2],
     ['pointermove', 3], ['pointerleave', 4]]) {
     stage.addEventListener(name, event => {
-        if (busy || !selected)
+        if (engineStopped || busy || !selected)
             return;
         if (phase === 0) {
+            if (event.pointerType === 'touch') {
+                const [x, y] = point(event);
+                touchPointers.set(event.pointerId, { x, y, start: y, scrolling: false });
+            }
             stage.focus({ preventScroll: true });
-            stage.setPointerCapture(event.pointerId);
+            try { stage.setPointerCapture(event.pointerId); } catch { /* capture may be unavailable */ }
+        }
+        const touch = touchPointers.get(event.pointerId);
+        if (touch && phase === 3) {
+            const [, y] = point(event);
+            if (touch.scrolling || Math.abs(y - touch.start) > 5) {
+                const raw = call('scroll', 'string', ['number', 'number', 'number'], [touch.x, touch.start, touch.y - y]);
+                if (raw && JSON.parse(raw).length) {
+                    if (!touch.scrolling) inputResult(call('pointer', 'string', ['number', 'number', 'number', 'number'], [2, event.pointerId, ...point(event)]));
+                    touch.scrolling = true;
+                    inputResult(raw);
+                }
+                touch.y = y;
+                if (touch.scrolling) return;
+            }
+        }
+        if (touch && (phase === 1 || phase === 2)) {
+            touchPointers.delete(event.pointerId);
+            if (touch.scrolling) return;
         }
         inputResult(call('pointer', 'string', ['number', 'number', 'number', 'number'], [phase, event.pointerId, ...point(event)]));
         if (phase === 0 || phase === 1)
@@ -1032,10 +1082,12 @@ for (const [name, phase] of [['pointerdown', 0], ['pointerup', 1], ['pointercanc
     });
 }
 stage.addEventListener('lostpointercapture', event => {
+    touchPointers.delete(event.pointerId);
+    if (engineStopped || !selected || busy) return;
     inputResult(call('pointer', 'string', ['number', 'number', 'number', 'number'], [2, event.pointerId, ...point(event)]));
 });
 function key(event) {
-    if (busy || !selected || event.isComposing || composing)
+    if (engineStopped || busy || !selected || event.isComposing || composing)
         return;
     const editing = document.activeElement === editor;
     if (editing && event.key === 'Backspace') {
@@ -1059,7 +1111,7 @@ stage.addEventListener('keydown', event => {
 });
 editor.addEventListener('keydown', key);
 function commitText() {
-    if (!editor.value || !selected || busy)
+    if (engineStopped || !editor.value || !selected || busy)
         return;
     inputResult(call('text', 'string', ['string'], [editor.value]));
     editor.value = '';
@@ -1072,11 +1124,17 @@ editor.addEventListener('compositionend', () => {
     commitText();
 });
 editor.addEventListener('input', event => {
-    if (!event.isComposing && !composing)
-        commitText();
+    if (!event.isComposing && !composing) commitText();
+});
+// Mobile keyboards often emit beforeinput rather than physical keydown.
+editor.addEventListener('beforeinput', event => {
+    if (event.inputType === 'deleteContentBackward' && !editor.value && !engineStopped && selected && !busy) {
+        event.preventDefault();
+        inputResult(call('key', 'string', ['number'], [7]));
+    }
 });
 stage.addEventListener('wheel', event => {
-    if (busy || !selected)
+    if (engineStopped || busy || !selected)
         return;
     event.preventDefault();
     inputResult(call('scroll', 'string', ['number', 'number', 'number'], [...point(event), event.deltaY / 10]));
@@ -1240,10 +1298,11 @@ $('file-search').oninput = filterUiFiles;
 $('ui-files').onchange = () => $('open-ui-file').disabled = !$('ui-files').value;
 $('open-ui-file').onclick = openUiFile;
 $('ui-files').ondblclick = openUiFile;
+$('pixel-perfect').onchange = () => { dirty = true; };
 $('fragment-scope').onchange = () => { if (!busy) compileDocument(''); };
-$('desktop-defaults').onchange = () => { if (!busy) apply(); };
-$('entry').onchange = event => compileDocument(event.target.value);
-$('compile').onclick = () => { if (!busy) compileDocument(); };
+$('host-profile').onchange = () => { if (!busy) apply(); };
+$('entry').onchange = event => { manuallySelected = event.target.value; compileDocument(manuallySelected); };
+$('compile').onclick = () => { if (!busy && compileDocument() && matchMedia('(max-width: 790px)').matches) showPanel('preview'); };
 $('live').onchange = scheduleCompile;
 $('source').addEventListener('keydown', event => {
     if ((event.ctrlKey || event.metaKey) && event.key === 'Enter') {
@@ -1280,10 +1339,34 @@ for (const button of document.querySelectorAll('[data-tab]')) {
         }
     };
 }
-for (const button of document.querySelectorAll('[data-panel]')) {
-    if (button.tagName === 'BUTTON')
-        button.onclick = () => $('workspace').dataset.panel = button.dataset.panel;
+function showPanel(panel) {
+    $('workspace').dataset.panel = panel;
+    for (const button of document.querySelectorAll('button[data-panel]'))
+        button.setAttribute('aria-pressed', String(button.dataset.panel === panel));
+    fitCanvas();
 }
+for (const button of document.querySelectorAll('button[data-panel]'))
+    button.onclick = () => showPanel(button.dataset.panel);
+const presets = { desktop: [960, 540, 2, 'desktop'], phone: [1280, 720, 3, 'pocket'], portrait: [720, 1280, 2, 'pocket'], tablet: [1024, 768, 2, 'pocket'] };
+function setDevice(name, refresh = true) {
+    if (!presets[name]) return;
+    const [w, h, scale, profile] = presets[name];
+    $('width').value = w; $('height').value = h; $('scale').value = scale;
+    $('host-profile').value = profile;
+    if (refresh && !busy && selected) apply();
+    dirty = true;
+}
+$('device').onchange = () => setDevice($('device').value);
+if (touchDevice) { const preset = innerHeight > innerWidth ? 'portrait' : 'phone'; $('device').value = preset; setDevice(preset, false); }
+for (const id of ['width', 'height', 'scale']) $(id).addEventListener('input', () => { $('device').value = 'custom'; });
+// The visual viewport shrinks around mobile keyboards; keep the editor and footer in view.
+function resizeViewport() {
+    if (window.visualViewport && touchDevice) document.documentElement.style.setProperty('--visual-height', `${Math.round(window.visualViewport.height)}px`);
+    fitCanvas();
+}
+window.visualViewport?.addEventListener('resize', resizeViewport);
+resizeViewport();
+document.addEventListener('visibilitychange', fitCanvas);
 new ResizeObserver(fitCanvas).observe(stage);
 window.addEventListener('resize', fitCanvas);
 canvas.addEventListener('webglcontextlost', event => {
@@ -1326,7 +1409,9 @@ try {
 }
 requestAnimationFrame(tick);
 
-void createMonacoEditor({
+if (nativeEditor) {
+    $('editor-engine').textContent = 'Touch editor';
+} else void createMonacoEditor({
     element: $('source-editor'),
     value: () => sourceEditor.value,
     cursor: $('cursor-position'),

@@ -21,8 +21,8 @@ test('case-only path resolution is unique and exact paths take priority', () => 
     assert.equal(casePath(set,index,'A/B.PNG'), null);
 });
 test('physical preview resolution retains logical viewport and DPR', () => {
-    assert.deepEqual(previewRaster(960,540,480,300,2), {width:960,height:540,cssWidth:480,cssHeight:270});
-    assert.deepEqual(previewRaster(960,540,960,540,1), {width:960,height:540,cssWidth:960,cssHeight:540});
+    assert.deepEqual(previewRaster(960,540,480,300,2), {width:960,height:540,cssWidth:480,cssHeight:270,scale:1});
+    assert.deepEqual(previewRaster(960,540,960,540,1), {width:960,height:540,cssWidth:960,cssHeight:540,scale:1});
 });
 test('JSONC metadata preserves literal slashes and exposes inherited controls', () => {
     assert.deepEqual(parseJsonc('\uFEFF{/*a*/"url":"https://foo", //b\n "a":[1,],}'), {url:'https://foo', a:[1]});
@@ -32,8 +32,8 @@ test('JSONC metadata preserves literal slashes and exposes inherited controls', 
     assert.equal(data.$pocket_screen,false);
     assert.equal(data['#title'],'Example');
 });
-test('supplied Bedrock archive imports and its registry resolves', {skip: !process.env.JSONUI_CORPUS_ZIP}, async () => {
-    const zip = zipReader(new Uint8Array(await readFile(process.env.JSONUI_CORPUS_ZIP)));
+test('supplied Bedrock archive imports and its registry resolves', async () => {
+    const zip = zipReader(new Uint8Array(await readFile(process.env.JSONUI_CORPUS_ZIP || new URL('../assets/vanilla-ui.zip', import.meta.url))));
     const files = packEntries(zip.names.filter(name => !name.endsWith('/')).map(name => ({name, size:zip.size(name)})), 'ui.zip');
     assert.ok(files.length > 190);
     const byPath = new Map(files.map(e => [e.path,e.name]));
@@ -47,4 +47,12 @@ test('supplied Bedrock archive imports and its registry resolves', {skip: !proce
     }
     assert.ok(parsed > 190);
     console.log(`Imported ${files.length} files, parsed ${parsed} JSONC documents, resolved ${registry.ui_defs.length} registry entries`);
+});
+
+test('phone profile and DPR scaling', () => {
+    const data = JSON.parse(hostPayload('{"#title":"mobile"}', 'pocket'));
+    assert.equal(data.$touch,true); assert.equal(data.$desktop_screen,false); assert.equal(data.$pocket_screen,true);
+    assert.deepEqual(previewRaster(720,1280,360,640,2,2,true), {width:720,height:1280,cssWidth:360,cssHeight:640,scale:2});
+    const low = previewRaster(4096,4096,4000,4000,3,1,false,2048);
+    assert.ok(low.width<=2048&&low.height<=2048);
 });

@@ -1,3 +1,4 @@
+import { emergencyGlyphs } from './fallback-glyphs.js';
 // Bedrock default8 sheet order (not a CP437 or Unicode-linear atlas).
 const default8Rows = [
     "\u00c0\u00c1\u00c2\u00c8\u00ca\u00cb\u00cd\u00d3\u00d4\u00d5\u00da\u00df\u00e3\u00f5\u011f\u0130",
@@ -89,7 +90,7 @@ export function atlasGlyphs(image, data, rows, height = 8, ascent = 7, mode = 'b
     return result;
 }
 
-export function styledCharacters(text, color, state = { color, bold: false, italic: false, obfuscated: false }) {
+export function styledCharacters(text, color, state = { color, bold: false, italic: false, obfuscated: false }, options = {}) {
     const characters = Array.from(text);
     const result = [];
     for (let i = 0; i < characters.length; ++i) {
@@ -97,7 +98,7 @@ export function styledCharacters(text, color, state = { color, bold: false, ital
         if (char === '\u00a7' && i + 1 < characters.length) {
             const code = characters[i + 1].toLowerCase();
             if (Object.hasOwn(colors, code)) {
-                state.color = colors[code];
+                if (!options.ignoreColors) state.color = colors[code];
             } else if (code === 'r') {
                 Object.assign(state, { color, bold: false, italic: false, obfuscated: false });
             } else if (code === 'l') {
@@ -110,6 +111,7 @@ export function styledCharacters(text, color, state = { color, bold: false, ital
                 result.push({ char, ...state });
                 continue;
             }
+            if (options.showSymbol) { result.push({ char, ...state }, { char: characters[i + 1], ...state }); }
             ++i;
             continue;
         }
@@ -128,6 +130,18 @@ export class MinecraftFonts {
         this.requestPage = requestPage;
         this.base = new Map();
         this.fallback = new Map();
+        this.emergency = new Map();
+        const bitmap = document.createElement('canvas');
+        bitmap.width = 16 * 8; bitmap.height = 6 * 8;
+        const context = bitmap.getContext('2d');
+        context.fillStyle = '#fff';
+        for (const [index, g] of emergencyGlyphs().entries()) {
+            const x = index % 16 * 8, y = Math.floor(index / 16) * 8;
+            for (const [row, bits] of g.rows.entries())
+                for (let col = 0; col < g.width; ++col)
+                    if (bits & (1 << (4 - g.first - col))) context.fillRect(x + col, y + row, 1, 1);
+            this.emergency.set(g.char, { image: bitmap, x, y, w: g.width, h: 8, width: g.width, height: 8, advance: g.width + 1, top: 0 });
+        }
         this.pages = new Map();
         this.faces = new Map();
         this.tintCache = new WeakMap();
@@ -179,7 +193,7 @@ export class MinecraftFonts {
         const page = code >> 8;
         if (page <= 255 && !this.pages.has(page))
             this.requestPage(page);
-        return this.pages.get(page)?.get(char) || this.fallback.get(char);
+        return this.pages.get(page)?.get(char) || this.fallback.get(char) || this.emergency.get(char);
     }
 
     get bedrockReady() {
@@ -195,7 +209,7 @@ export class MinecraftFonts {
         if (this.pages.get(0)?.size) return 'Bedrock Unicode bitmap';
         if (this.faces.has(0)) return 'Bedrock Mojangles font';
         if (this.fallback.size) return 'Java Edition bitmap fallback';
-        return 'System fallback · Minecraft assets unavailable';
+        return 'Emergency bitmap · Minecraft font not loaded';
     }
 
     family(kind) {
@@ -208,8 +222,8 @@ export class MinecraftFonts {
         return `${decorations}${(kind === 1 ? 10 : 8) * scale}px ${family ? `"${family}", ` : ''}monospace`;
     }
 
-    layout(context, text, scale, kind, color, state) {
-        const characters = styledCharacters(text, color, state);
+    layout(context, text, scale, kind, color, state, options) {
+        const characters = styledCharacters(text, color, state, options);
         const items = [];
         for (const item of characters) {
             const useVector = this.faces.has(kind) && (kind !== 0 || !this.base.size && !this.pages.get(0)?.size);

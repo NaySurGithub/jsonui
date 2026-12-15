@@ -16,11 +16,18 @@ export const desktopDefaults = Object.freeze({
     $top_vertical_safezone_size: 0, $bottom_vertical_safezone_size: 0
 });
 
-export function hostPayload(source, desktop) {
+export const pocketDefaults = Object.freeze({
+    ...desktopDefaults, $desktop_screen: false, $pocket_screen: true, $touch: true,
+    $mouse: false, $is_desktop: false, $win10_edition: false, $microsoft_os: false,
+    $ms_platform: false, $is_android: true, $is_ios: false
+});
+
+export function hostPayload(source, profile) {
     const data = parseJsonc(source);
     if (!data || typeof data !== 'object' || Array.isArray(data))
         throw Error('Host data must be a JSON object');
-    return JSON.stringify(desktop ? { ...desktopDefaults, ...data } : data);
+    return JSON.stringify(profile === "pocket" ? { ...pocketDefaults, ...data } :
+        profile === "desktop" || profile === true ? { ...desktopDefaults, ...data } : data);
 }
 
 export function documentDefinitions(source, scope = 'preview') {
