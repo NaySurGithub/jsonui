@@ -525,6 +525,13 @@ EXPORT const char* jsonui_preview_reload_fonts() {
     return response.c_str();
 }
 
+EXPORT const char* jsonui_preview_font_faces() {
+    auto names = value::MakeArray();
+    for (auto& name : fonts->faces())
+        names.Push(value(std::move(name)));
+    return answer(std::move(names));
+}
+
 EXPORT const char* jsonui_preview_font_description() {
     response = fonts->description();
     return response.c_str();

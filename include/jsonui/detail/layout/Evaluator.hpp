@@ -112,6 +112,8 @@ class Evaluator {
     static void Keep(NodeMemo& parent, NodeMemo& child);
     static void MergeVarReads(NodeMemo& into, const NodeMemo& from);
     int widgetDepth = 0;
+    int artworkDepth = 0;
+    bool artworkAnimationActive = true;
 
     // Variables are layered instead of copied: a control's conditional variables (and a factory
     // item's variables) live in their own small map whose parent is the enclosing scope's map.
@@ -178,7 +180,9 @@ class Evaluator {
 
     void SizeSpecs(LNode& n, Dim& w, Dim& h) const;
 
-    void Intrinsic(LNode& n, float pw, const Dim& wd, float& iw, float& ih);
+    void Intrinsic(LNode& n, float pw, float ph, const Dim& wd, float fillW, float sibW,
+                   float& iw, float& ih);
+    void MeasureLabel(LNode& n, float wrap, float& iw, float& ih);
 
     float FontScale(const LNode& n) const;
 

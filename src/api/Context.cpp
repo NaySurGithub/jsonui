@@ -667,6 +667,7 @@ const frame& screen::layout(extent viewport) {
         p->cache.Reset();
         p->anim.bindingRecs.clear();
         p->anim.recs.clear();
+        p->anim.activeWidgetArtwork.clear();
         p->anim.animating = false;
     }
     p->widgets.prune(previous, p->anim.liveInstances);

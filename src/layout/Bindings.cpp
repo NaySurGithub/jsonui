@@ -66,10 +66,8 @@ const LNode* Evaluator::FindControl(const std::string& name, bool siblingOnly, b
 void Evaluator::WrapFinal(LNode& n) {
     const float scale = FontScale(n);
     const FontKind font = LabelFont(n);
-    int lines = 1;
-    float width = 0;
     n.lines.clear();
-    if (n.text.empty())
+    if (n.text.empty() && !n.bag.Find("#edit_display_text"))
         return;
 
     if (services.fonts) {
@@ -77,13 +75,12 @@ void Evaluator::WrapFinal(LNode& n) {
         style.wrap_width = n.w > 0 ? n.w : 0;
         style.gui_scale = services.guiScale;
         style.editing = n.bag.Find("#edit_display_text") != nullptr;
+        if (!style.editing)
+            style.max_height = n.h;
         n.lines = services.fonts->layout_metrics(n.text, style).lines;
         return;
     }
-    const float wrap = std::max(n.w, n.textWidth) + 0.01f;
-    WrapLines(n.text, scale, font, wrap, n.lines);
-    (void)lines;
-    (void)width;
+    WrapLines(n.text, scale, font, n.w > 0 ? n.w : 0.f, n.lines);
 }
 
 void Evaluator::WrapLines(const std::string& text, float scale, FontKind font, float wrapWidth,
@@ -546,12 +543,13 @@ bool Evaluator::Dynamic(const json::Value& v) {
 namespace {
 // Properties a "#name" entry in the property bag overrides, sorted for binary search: this runs for
 // every bag entry of every control on every layout.
-constexpr std::array<std::string_view, 43> kBagProperties{
+constexpr std::array<std::string_view, 49> kBagProperties{
     "allow_clipping",
     "allow_debug_missing_texture",
     "alpha",
     "anchor_from",
     "anchor_to",
+    "backup_font_type",
     "bilinear",
     "clip_direction",
     "clip_pixelperfect",
@@ -566,6 +564,9 @@ constexpr std::array<std::string_view, 43> kBagProperties{
     "grayscale",
     "grid_dimensions",
     "grid_position",
+    "hide_hyphen",
+    "ignore_color_codes",
+    "ignore_formatting_codes",
     "keep_ratio",
     "layer",
     "line_padding",
@@ -574,11 +575,13 @@ constexpr std::array<std::string_view, 43> kBagProperties{
     "locked_color",
     "max_size",
     "min_size",
+    "notify_on_ellipses",
     "offset",
     "orientation",
     "priority",
     "propagate_alpha",
     "shadow",
+    "show_formatting_symbol",
     "size",
     "text",
     "text_alignment",

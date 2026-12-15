@@ -78,58 +78,60 @@ void Evaluator::SizeSpecs(LNode& n, Dim& w, Dim& h) const {
     }
 }
 
-void Evaluator::Intrinsic(LNode& n, float pw, const Dim& wd, float& iw, float& ih) {
-    if (n.type == "label") {
-        float scale = FontScale(n);
-        const FontKind font = LabelFont(n);
+void Evaluator::MeasureLabel(LNode& n, float wrap, float& iw, float& ih) {
+    const auto& plain = n.text;
+    n.textMeasureWrap = Known(wrap) && wrap > 0 ? wrap : 0.f;
+    if (services.fonts) {
+        auto style = detail::label_style(n.p);
+        style.wrap_width = n.textMeasureWrap;
+        style.gui_scale = services.guiScale;
+        style.editing = n.bag.Find("#edit_display_text") != nullptr;
+        const auto layout = services.fonts->layout_metrics(plain, style);
+        iw = layout.width;
+        ih = plain.empty() && !style.editing ? 0.f : layout.height;
+        n.textLines = std::max<int>(1, static_cast<int>(layout.lines.size()));
+        n.textWidth = layout.width;
+        return;
+    }
+    const auto scale = FontScale(n);
+    const auto font = LabelFont(n);
+    int lines = 1;
+    float width = 0;
+    LayoutText(plain, scale, font, wrap, lines, width);
+    iw = LabelDefaultWidth(width, font == FontKind::Bitmap);
+    ih = plain.empty() && !n.bag.Find("#edit_display_text") ? 0.f :
+         std::max(0.f, static_cast<float>(lines) * LineHeight(scale, font) +
+                       (lines - 1) * static_cast<float>(n.Num("line_padding", 0)) * scale);
+    n.textLines = lines;
+    n.textWidth = width;
+}
 
-        const std::string& plain = n.text;
-        float wrap = kUnknown;
+void Evaluator::Intrinsic(LNode& n, float pw, float ph, const Dim& wd, float fillW, float sibW,
+                          float& iw, float& ih) {
+    if (n.type == "label") {
         DimContext c;
         c.parent = pw;
-        float fixed = kUnknown;
-        if (!wd.empty() && !UsesKind(wd, Term::Default) && !UsesKind(wd, Term::PctChildren) &&
-            !UsesKind(wd, Term::PctChildrenMax) && !UsesKind(wd, Term::PctSibling)) {
-            float t = kUnknown;
-            if (EvalDim(wd, c, t))
-                fixed = t;
+        c.fill = fillW;
+        c.sibling = sibW;
+        float wrap = kUnknown;
+        // Resolve an explicit width, including fill and sibling terms. Clamp before wrapping,
+        // otherwise a narrower max_size leaves the intrinsic height at the old line count.
+        if (!wd.empty() && !UsesKind(wd, Term::Default) && EvalDim(wd, c, wrap)) {
+            float h = kUnknown;
+            ClampSize(n, pw, ph, wrap, h, 0);
+        } else {
+            wrap = kUnknown;
+            if (const auto* m = n.Get("max_size"); m && m->IsArray() && m->ArrayOrEmpty().size() >= 2) {
+                const Dim md = ParseDim(m->ArrayOrEmpty()[0]);
+                float maxWidth = 0.f;
+                if (!md.empty() && !UsesKind(md, Term::Default) && EvalDim(md, c, maxWidth) && maxWidth > 0) {
+                    wrap = maxWidth;
+                    float h = kUnknown;
+                    ClampSize(n, pw, ph, wrap, h, 0);
+                }
+            }
         }
-        if (Known(fixed))
-            wrap = fixed;
-        float maxW = kUnknown;
-        if (const json::Value* m = n.Get("max_size"); m && m->IsArray() && m->ArrayOrEmpty().size() >= 2) {
-            float t = kUnknown;
-            Dim md = ParseDim(m->ArrayOrEmpty()[0]);
-            DimContext mc;
-            mc.parent = pw;
-            if (!md.empty() && !UsesKind(md, Term::Default) && EvalDim(md, mc, t) && t > 0)
-                maxW = t;
-        }
-        if (!Known(wrap) && Known(maxW))
-            wrap = maxW;
-        if (services.fonts) {
-            auto style = detail::label_style(n.p);
-            style.wrap_width = Known(wrap) && wrap > 0 ? wrap : 0;
-            style.gui_scale = services.guiScale;
-            style.editing = n.bag.Find("#edit_display_text") != nullptr;
-            const auto layout = services.fonts->layout_metrics(plain, style);
-            iw = layout.width;
-            ih = plain.empty() && !style.editing ? 0.f : layout.height;
-            n.textLines = std::max<int>(1, static_cast<int>(layout.lines.size()));
-            n.textWidth = layout.width;
-            return;
-        }
-        const float line = LineHeight(scale, font);
-        int lines = 1;
-        float width = 0;
-        std::string measured = plain;
-        while (!measured.empty() && (measured.back() == ' ' || measured.back() == '\t'))
-            measured.pop_back();
-        LayoutText(measured, scale, font, wrap, lines, width);
-        iw = LabelDefaultWidth(width, font == FontKind::Bitmap);
-        ih = static_cast<float>(lines) * line + (lines - 1) * static_cast<float>(n.Num("line_padding", 0));
-        n.textLines = lines;
-        n.textWidth = width;
+        MeasureLabel(n, wrap, iw, ih);
         return;
     }
     if (n.type == "image") {
@@ -520,10 +522,8 @@ void Evaluator::Offset(const LNode& k, float pw, float ph, float& x, float& y) c
         if (const json::Value* v = k.bag.Find("#anchored_offset_value_y"); v && v->IsNumber())
             y += static_cast<float>(v->NumberOr());
     }
-    if (const json::Value* v = k.bag.Find("#offset"); v && v->IsArray() && v->ArrayOrEmpty().size() >= 2) {
-        x += static_cast<float>(v->ArrayOrEmpty()[0].NumberOr(0));
-        y += static_cast<float>(v->ArrayOrEmpty()[1].NumberOr(0));
-    }
+    // #offset is a property override, already materialized by ResolveProps. Anchored
+    // offsets above are a separate additive displacement; do not apply #offset again.
 }
 
 }

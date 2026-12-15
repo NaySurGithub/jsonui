@@ -1,4 +1,4 @@
-import { schema, snippets, completionContext, matching } from './language.js';
+import { schema, snippets, completionContext, matching, enumOptions, propertyOptions } from './language.js';
 import { documentDefinitions } from './preview-data.js';
 
 let library;
@@ -29,7 +29,7 @@ function references(source) {
 }
 
 export async function createMonacoEditor(options) {
-    const { element, value, cursor, onChange, onRun, textures, definitions, bindings, scope } = options;
+    const { element, value, cursor, onChange, onRun, textures, definitions, bindings, scope, fonts } = options;
     const monaco = await loadMonaco();
     const uri = monaco.Uri.parse('inmemory://jsonui/preview.jsonc');
     monaco.languages.json.jsonDefaults.setDiagnosticsOptions({
@@ -52,6 +52,8 @@ export async function createMonacoEditor(options) {
             let values;
             switch (context.kind) {
                 case 'texture': values = textures(); break;
+                case 'enum': values = enumOptions(context.property, fonts?.() || []); break;
+                case 'property': values = propertyOptions; break;
                 case 'template': values = [...documentDefinitions(current.getValue(), scope?.() || 'preview'), ...definitions()]; break;
                 case 'binding': values = [...references(current.getValue()), ...references(bindings())]; break;
                 case 'snippet':
@@ -62,10 +64,12 @@ export async function createMonacoEditor(options) {
                     })) };
                 default: return { suggestions: [] };
             }
-            return { suggestions: matching(values, context.prefix).map(label => ({
-                label, insertText: label, range,
+            return { suggestions: matching(values, context.prefix, context.kind === 'property' || context.kind === 'enum' ? 1024 : 150).map(label => ({
+                label, insertText: JSON.stringify(label).slice(1, -1), range,
                 detail: `JSON UI ${context.kind}`,
-                kind: context.kind === 'texture' ? monaco.languages.CompletionItemKind.File :
+                kind: context.kind === 'property' ? monaco.languages.CompletionItemKind.Property :
+                    context.kind === 'enum' ? monaco.languages.CompletionItemKind.EnumMember :
+                    context.kind === 'texture' ? monaco.languages.CompletionItemKind.File :
                     monaco.languages.CompletionItemKind.Reference
             })) };
         }

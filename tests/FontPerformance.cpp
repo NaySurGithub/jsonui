@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <cstdlib>
 #include <chrono>
+#include <cmath>
 int main() {
     jsonui::font_system font;
     jsonui::text_style style;
@@ -38,6 +39,24 @@ int main() {
             assert(cached.ellipses == rendered.ellipses);
         }
     }
+    // Center/right alignment use the measured line width, snapped at each GUI scale.
+    style = {};
+    style.editing = true;
+    style.wrap_width = 80;
+    for (const float scale : {1.f, 1.5f, 2.f, 3.f}) {
+        style.gui_scale = scale;
+        for (const auto align : {jsonui::text_align::left, jsonui::text_align::center, jsonui::text_align::right}) {
+            style.align = align;
+            const auto layout = font.layout("Test", style);
+            const float factor = align == jsonui::text_align::left ? 0.f : align == jsonui::text_align::center ? .5f : 1.f;
+            const float expected = std::round((80.f - layout.line_widths.front()) * factor * scale) / scale;
+            assert(std::abs(layout.edit_lines.front().stops.front().x - expected) < .0001f);
+        }
+    }
+    style = {};
+    style.show_symbol = true;
+    const auto symbols = font.layout_metrics("\xc2\xa7" "aText", style);
+    assert(symbols.lines.size() == 1 && symbols.lines.front() == "\xc2\xa7" "Text");
     style = {};
     const auto fixture = std::getenv("JSONUI_TEST_THEME_FONT");
     if (!fixture) return 0;
@@ -56,6 +75,8 @@ int main() {
         assert(text.width > 0 && !text.quads.empty());
         assert(std::ranges::all_of(text.quads, [](const auto& q) { return q.kind == jsonui::glyph_kind::coverage; }));
         assert(font.layout_metrics("Hello", style).width == text.width);
+        for (const auto& q : text.quads)
+            assert(q.dst.height <= text.first_line + .0001f);
     }
     assert(font.description().find("MinecraftTen.ttf") != std::string::npos);
     std::cout << "Runtime theme font resolution and metric parity passed\n";

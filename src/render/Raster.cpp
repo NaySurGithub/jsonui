@@ -104,7 +104,7 @@ void renderer::render_into(image& target, const frame& scene, const render_optio
             style.gui_scale = gs;
             style.time = options.time;
             style.editing = editing;
-            if (!editing && flag(p, "notify_on_ellipses", false))
+            if (!editing)
                 style.max_height = c.bounds.height;
             const auto layout = fonts_->layout(text, style);
             const float ox = c.bounds.x, oy = c.bounds.y;

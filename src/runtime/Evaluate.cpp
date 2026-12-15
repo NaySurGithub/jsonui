@@ -112,6 +112,7 @@ std::unique_ptr<LNode> Evaluator::Instantiate(const Node& node,
                                               bool parentEnabled, bool parentVisible, const char* runtimeName,
                                               bool artwork, std::string_view generatedScope) {
     LNode* const parentRecord = recording;
+    const auto inheritedBag = parentRecord ? parentRecord->childBag : nullptr;
     if (instantiated >= 100000) {
         Volatile();
         return nullptr;
@@ -121,10 +122,14 @@ std::unique_ptr<LNode> Evaluator::Instantiate(const Node& node,
     n->src = &node;
     n->type = node.type;
     n->id = runtimeName ? runtimeName : node.name;
+    n->widgetArtwork = artwork && (!services.hostWidgetPresentation ||
+        (services.hostWidgetAnimationState && parentRecord &&
+         (parentRecord->type == "button" || parentRecord->type == "toggle")));
     if (memoize) {
         n->memo = std::make_unique<NodeMemo>();
         auto& memo = *n->memo;
         memo.node = &node;
+        memo.inheritedBag = inheritedBag;
         memo.parentLayer = parentLayer;
         memo.inheritedAlpha = inheritedAlpha;
         memo.parentEnabled = parentEnabled;
@@ -238,6 +243,19 @@ std::unique_ptr<LNode> Evaluator::Instantiate(const Node& node,
         if (c.age > 0)
             n->initialAnimationAge = c.age;
     }
+    // Artwork visibility is separate from binding visibility: all state controls still
+    // participate in binding evaluation, but only presented ones run their tracks.
+    struct ArtworkScope {
+        int& depth;
+        bool& active;
+        const int oldDepth;
+        const bool oldActive;
+        ~ArtworkScope() { depth = oldDepth; active = oldActive; }
+    } artworkScope{artworkDepth, artworkAnimationActive, artworkDepth, artworkAnimationActive};
+    if (n->widgetArtwork && services.anim) {
+        ++artworkDepth;
+        artworkAnimationActive &= services.anim->activeWidgetArtwork.contains(n->instanceKey);
+    }
     if (memoize) {
         n->memo->age = n->initialAnimationAge;
         if (auto reused =
@@ -246,6 +264,16 @@ std::unique_ptr<LNode> Evaluator::Instantiate(const Node& node,
             if (parentRecord && parentRecord->memo)
                 Keep(*parentRecord->memo, *reused->memo);
             return reused;
+        }
+    }
+    // Private authored values win; missing/null private entries inherit the parent's
+    // child bag. Host state and bindings are applied afterwards as usual.
+    if (inheritedBag) {
+        const auto* own = node.props.Find("property_bag");
+        for (const auto& [key, value] : inheritedBag->ObjectOrEmpty()) {
+            const auto* local = own ? own->Find(key) : nullptr;
+            if (!local || local->IsNull())
+                n->bag.Set(key, value);
         }
     }
     if (services.controlProperties) {
@@ -399,7 +427,7 @@ std::unique_ptr<LNode> Evaluator::Instantiate(const Node& node,
                                       : std::nullopt;
             if (override) {
                 alpha = *override;
-            } else if (visible && parentVisible && services.anim && services.animDef) {
+            } else if (visible && parentVisible && artworkAnimationActive && services.anim && services.animDef) {
                 std::unordered_map<std::string, json::Value> out;
                 RunAnimation(a->StringOrEmpty(), n->src->ns, AnimKey(*n) + "|" + a->StringOrEmpty(), n.get(),
                              out, vars);
@@ -431,9 +459,30 @@ std::unique_ptr<LNode> Evaluator::Instantiate(const Node& node,
             n->text = field->StringOrEmpty();
     }
 
+    // Only explicitly authored child properties propagate; private properties never do.
+    n->childBag = inheritedBag;
+    if (const auto* declared = n->Get("property_bag_for_children"); declared && declared->IsObject() &&
+        !declared->ObjectOrEmpty().empty()) {
+        auto childBag = *declared;
+        for (auto& [key, value] : childBag.As<json::Value::Object>()) {
+            (void)key;
+            value = ResolveValue(*n, value, vars);
+        }
+        if (inheritedBag) {
+            for (const auto& [key, value] : inheritedBag->ObjectOrEmpty()) {
+                const auto* local = childBag.Find(key);
+                if (!local || local->IsNull())
+                    childBag.Set(key, value);
+            }
+        }
+        n->childBag = std::make_shared<const json::Value>(std::move(childBag));
+    }
+
     auto addKid = [&](std::unique_ptr<LNode> kid) {
-        if (kid)
+        if (kid) {
+            n->hasArtworkAnimation |= kid->hasArtworkAnimation;
             n->kids.push_back(std::move(kid));
+        }
     };
     const std::string gridCollection = n->type == "grid" ? n->Str("collection_name") : std::string();
     int cols = 1, rows = 1;
@@ -705,6 +754,7 @@ std::unique_ptr<LNode> Evaluate(const Node& root, const UiData& data, const UiSe
             host->rootKey = key;
             if (switching) {
                 host->recs.clear();
+                host->activeWidgetArtwork.clear();
                 host->bindingRecs.clear();
                 host->events.clear();
                 host->eventSerials.clear();
@@ -752,8 +802,27 @@ std::unique_ptr<LNode> Evaluate(const Node& root, const UiData& data, const UiSe
             if (rec.transitionEvent == "screen.exit_pop" && !visible.contains(rec.ownerKey))
                 rec.transitionUntil = host->now;
     }
-    if (!services.hostWidgetPresentation)
-        layout::ApplyWidgetVisuals(*tree);
+    if (!services.hostWidgetPresentation || services.hostWidgetAnimationState) {
+        layout::ApplyWidgetVisuals(*tree, services.hostWidgetPresentation);
+        if (auto* host = services.anim; host &&
+            (tree->hasArtworkAnimation || !host->activeWidgetArtwork.empty())) {
+            AnimHost::KeySet active;
+            const auto collect = [&](const auto& self, const LNode& n) -> void {
+                if (!n.visible || !n.paint || !n.hasArtworkAnimation)
+                    return;
+                if (n.widgetArtwork)
+                    active.insert(n.instanceKey);
+                for (const auto& child : n.kids)
+                    self(self, *child);
+            };
+            collect(collect, *tree);
+            if (active != host->activeWidgetArtwork) {
+                host->activeWidgetArtwork = std::move(active);
+                host->replayNeeded = true;
+                host->animating = true;
+            }
+        }
+    }
     evaluator.Measure(*tree, guiW, guiH, layout::kUnknown, layout::kUnknown, layout::kUnknown,
                       layout::kUnknown, true);
     tree->w = guiW;

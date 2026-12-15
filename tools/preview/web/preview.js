@@ -52,6 +52,7 @@ const bitmapCache = new Map();
 const pending = new Map();
 const downloads = new Map();
 let fontFallbackTask, assetPreparationTask, themeFontTask;
+let fontFaces = [];
 let fontDescription = 'Built-in fallback bitmap font';
 let currentPlatform = '';
 let manifest, assetPaths = new Set(), assetCase = new Map(), roots = [], definitionRoots = [], definitions = [];
@@ -730,6 +731,9 @@ function fontAsset(names) {
 function loadFonts(reload = true) {
     if (engineStopped) return fontDescription;
     const description = call(reload ? 'reload_fonts' : 'font_description', 'string') || fontDescription;
+    // Fetch the actual registered faces and aliases only when the font repository changes.
+    fontFaces = JSON.parse(call('font_faces', 'string'));
+
     const primary = fontAsset(['font/default8.png', 'font/default8.tga', 'texts/en_US/font/default8.png', 'texts/en_US/font/default8.tga']);
     fontDescription = primary?.startsWith('/vanilla/') ? `Minecraft Bedrock bitmap · ${description}` :
         primary?.startsWith('/javafont/') ? `Minecraft Java bitmap (Bedrock layout) · ${description}` :
@@ -1462,6 +1466,7 @@ if (nativeEditor) {
     },
     textures: () => textureNames,
     definitions: () => definitions,
+    fonts: () => fontFaces,
     scope: () => $('fragment-scope').value,
     bindings: () => $('bindings').value
 }).then(next => {

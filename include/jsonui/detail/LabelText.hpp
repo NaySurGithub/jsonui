@@ -54,6 +54,7 @@ inline std::vector<std::string> WrapLabelText(const std::string& text, float wra
 inline float LabelDefaultWidth(float measured, bool bitmapFont) {
     if (measured <= 0)
         return 0;
-    return std::ceil(measured) + (bitmapFont ? 1.0f : 0.0f);
+    (void)bitmapFont;
+    return std::ceil(measured);
 }
 }

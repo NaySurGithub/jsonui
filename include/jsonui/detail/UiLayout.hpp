@@ -90,6 +90,8 @@ struct AnimHost {
     // (an EvaluationCache can retain replaced trees; see EvaluationCache::retainRetired).
     using KeyViews =
         std::unordered_set<detail::hashed_view, detail::hashed_view_hash, detail::hashed_view_equal>;
+    // Only selected artwork subtrees that contain authored animation tracks.
+    KeySet activeWidgetArtwork;
     KeyViews liveInstances;
     KeyViews evaluatedAnimationOwners;
     std::deque<std::string> liveStorage; // keys of live controls that were not kept in the tree
@@ -157,6 +159,8 @@ class EvaluationCache;
 
 struct UiServices {
     bool hostWidgetPresentation = false;
+    // A host supplies #hovered/#pressed by instance key and presents animated button/toggle artwork.
+    bool hostWidgetAnimationState = false;
     // Bump when anything that evaluation reads without going through UiData changes (language,
     // fonts, packs, texture metadata). An EvaluationCache starts over when it differs.
     std::uint64_t contentGeneration = 0;
@@ -221,6 +225,7 @@ struct NodeMemo {
     std::vector<AnimHost::BindingRec*> bindingRecs;                       // binding records it owns
     // Instantiate arguments that shape the result besides the reads.
     const Node* node = nullptr;
+    std::shared_ptr<const json::Value> inheritedBag;
     std::string runtimeName;
     double age = 0;
     float inheritedAlpha = 1;
@@ -248,10 +253,15 @@ struct LNode {
     bool visible = true, enabled = true;
     bool paint = true;
 
+    // Widget state artwork is selected after binding evaluation. Its authored tracks
+    // are activated on the same layout pass (a replay is needed only on selection changes).
+    bool widgetArtwork = false, hasArtworkAnimation = false;
     bool layoutAnimationPending = false;
     std::string instanceKey;
     double initialAnimationAge = 0;
     json::Value bag = json::Value::MakeObject();
+    // Child-bag entries are separate from private properties and shared through unchanged branches.
+    std::shared_ptr<const json::Value> childBag;
 
     std::vector<std::string> defaultKeys;
     json::Value p = json::Value::MakeObject();
@@ -282,6 +292,7 @@ struct LNode {
     bool needSibW = false, needSibH = false;
     int textLines = 1;
     float textWidth = 0;
+    float textMeasureWrap = 0;
     std::vector<std::string> lines;
 
     std::string Str(const char* key, const std::string& fallback = {}) const {

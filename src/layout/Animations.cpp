@@ -235,7 +235,7 @@ void Evaluator::RunAnimation(const std::string& ref, const std::string& ns, cons
     if (rec.seen == 0 || rec.step >= chain.size() || rec.definitionSignature != signature) {
         rec = AnimHost::Rec{};
         rec.start = rec.lastTick = rec.activation =
-            host->now - (n ? std::max(0.0, n->initialAnimationAge) : 0.0);
+            host->now - (n && artworkDepth == 0 ? std::max(0.0, n->initialAnimationAge) : 0.0);
         rec.definitionSignature = signature;
     }
     rec.seen = host->epoch;
@@ -512,6 +512,11 @@ void Evaluator::ApplyAnimations(LNode& n, const std::string& instanceKey, const 
         }))
         return;
     Volatile(); // animated: its properties change with time
+    if (artworkDepth > 0) {
+        n.hasArtworkAnimation = true;
+        if (!artworkAnimationActive)
+            return; // no clock or events for a state control which is not being presented
+    }
     std::unordered_set<std::string> seen;
     std::unordered_map<std::string, json::Value> out;
     std::unordered_map<std::string, uint64_t> priorities;

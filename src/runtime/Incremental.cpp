@@ -171,6 +171,12 @@ std::unique_ptr<LNode> Evaluator::TryReuse(const std::string& key, const Node& n
         return nullptr;
     };
     const auto& memo = *candidate->memo;
+    const auto& inheritedBag = recording->memo->inheritedBag;
+    // A parent can be rebuilt while its child's host inputs remain unchanged.
+    // Do not adopt the child if the propagated properties changed in the meantime.
+    if (memo.inheritedBag != inheritedBag &&
+        (!memo.inheritedBag || !inheritedBag || *memo.inheritedBag != *inheritedBag))
+        return memo.stale ? nullptr : rebuild();
     if (memo.stale || memo.adopted || !memo.reusable || memo.node != &node ||
         memo.parentEnabled != parentEnabled || memo.parentVisible != parentVisible ||
         memo.artwork != artwork || memo.age != age || memo.hasRuntimeName != (runtimeName != nullptr) ||

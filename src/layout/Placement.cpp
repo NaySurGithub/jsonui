@@ -39,7 +39,7 @@ void Evaluator::Measure(LNode& n, float pw, float ph, float fillW, float fillH, 
     n.dependsH = UsesParent(hd) || UsesKind(hd, Term::Default);
 
     float intrinsicW = kUnknown, intrinsicH = kUnknown;
-    Intrinsic(n, pw, wd, intrinsicW, intrinsicH);
+    Intrinsic(n, pw, ph, wd, fillW, sibW, intrinsicW, intrinsicH);
 
     float w = kUnknown, h = kUnknown;
     auto resolve = [&]() {
@@ -201,6 +201,26 @@ void Evaluator::Measure(LNode& n, float pw, float ph, float fillW, float fillH, 
                 w = t;
                 ClampSize(n, pw, ph, w, h, 0);
             }
+        }
+    }
+    if (n.type == "label" && UsesKind(hd, Term::Default) && w > 0 && w != n.textMeasureWrap &&
+        (w + 0.001f < n.textWidth || (n.textMeasureWrap > 0 && w > n.textMeasureWrap && n.textLines > 1))) {
+        float measuredWidth = 0, measuredHeight = 0;
+        MeasureLabel(n, w, measuredWidth, measuredHeight);
+        DimContext c;
+        c.parent = ph;
+        c.parentX = w;
+        c.parentY = h;
+        c.fill = fillH;
+        c.sibling = sibH;
+        c.intrinsic = measuredHeight;
+        c.defaultValue = ph;
+        float resolved = h;
+        if (EvalDim(hd, c, resolved)) {
+            h = resolved;
+            ClampSize(n, pw, ph, w, h, 1);
+            if (inheritH && Known(sibH))
+                h = std::max(h, sibH);
         }
     }
     n.w = std::isfinite(w) ? std::max(0.0f, w) : 0.0f;

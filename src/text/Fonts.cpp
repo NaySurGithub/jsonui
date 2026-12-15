@@ -161,6 +161,7 @@ struct font_ref {
 struct metrics {
     float scale = 1;
     float wrap_height = 10;
+    float first_line = 0; // Explicit outline-font cell height, when known.
 };
 
 struct alias_def {
@@ -902,8 +903,15 @@ struct font_system::impl {
         if (auto a = aliases.find(name); a != aliases.end())
             return a->second.m;
         if (const auto kind = theme_kind(name); kind != engine::FontKind::Bitmap &&
-            (!faces.contains(name) || faces.find(name)->second.format == face_format::truetype))
-            return theme_font(kind) ? metrics{1.f, 9.f} : metrics{};
+            (!faces.contains(name) || faces.find(name)->second.format == face_format::truetype)) {
+            if (const auto* font = theme_font(kind)) {
+                // The theme glyphs are scaled to the requested em, not the 8-unit bitmap cell.
+                // Match the line box to the actual glyph cell used by named().
+                const float cell = 64.f * engine::FontEm(kind) * font->em_scale / font->pixel_scale;
+                return {1.f, std::max(9.f, cell), cell};
+            }
+            return {};
+        }
         if (auto f = faces.find(name); f != faces.end() && f->second.format == face_format::truetype)
             return {4.f / 3.f, 7.5f};
         if (auto s = scales.find(name); s != scales.end())
@@ -1441,12 +1449,8 @@ text_layout font_system::layout_impl(std::string_view text, const text_style& st
                     shown.tint = (shown.tint & 0xffffffu) | ((shown.tint >> 25) << 24);
                 auto l = make_letter(c.source, c.mapped, shown);
                 l.begin = c.begin;
-                l.end = codes[i].end;
+                l.end = c.end;
                 letters.push_back(l);
-                auto l2 = make_letter(codes[i].source, code, shown);
-                l2.begin = codes[i].begin;
-                l2.end = codes[i].end;
-                letters.push_back(l2);
                 continue;
             }
             auto l = make_letter(c.source, c.mapped, f);
@@ -1508,7 +1512,8 @@ text_layout font_system::layout_impl(std::string_view text, const text_style& st
 
     const metrics fm = m.face_metrics(face);
     const float step = std::max(.01f, (fm.wrap_height + style.line_padding) * style.size);
-    const float box = std::max(.01f, ((fm.scale - 1) * 4 + 8 + style.line_padding) * style.size);
+    const float first = fm.first_line > 0 ? fm.first_line : (fm.scale - 1) * 4 + 8;
+    const float box = std::max(.01f, (first + style.line_padding) * style.size);
     if (style.max_height > 0 && lines.size() > 1 && !style.editing) {
         std::size_t count = 1;
         while (count < lines.size() &&
