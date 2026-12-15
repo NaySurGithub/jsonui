@@ -23,9 +23,9 @@ namespace jsonui::engine {
 struct FactoryItem {
     std::string id;
     Vars vars;
-    std::string collection;
+    std::string collection{};
     int index = -1;
-    std::string identity;
+    std::string identity{};
     double age = 0;
 };
 

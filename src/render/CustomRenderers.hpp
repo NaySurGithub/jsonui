@@ -2,6 +2,7 @@
 // The game's native custom renderers ("renderer": "...") drawn in software.
 
 #include "Canvas.hpp"
+#include "ImageInternal.hpp"
 
 #include <jsonui/animation.hpp>
 #include <jsonui/assets.hpp>
@@ -18,12 +19,6 @@
 #include <vector>
 
 namespace jsonui::raster {
-
-struct gif_frames {
-    std::vector<image> frames;
-    std::vector<int> delays_ms;
-    int total_ms = 0;
-};
 
 // Per-control state for renderers that animate or remember values between frames.
 struct custom_state {

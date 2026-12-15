@@ -1,6 +1,7 @@
 cmake_minimum_required(VERSION 3.28)
 project(jsonui VERSION 0.1.0 LANGUAGES CXX)
 set(CMAKE_CXX_SCAN_FOR_MODULES OFF)
+option(JSONUI_BUILD_TESTS "Build native jsonui regression tests" ${PROJECT_IS_TOP_LEVEL})
 option(JSONUI_BUILD_TOOLS "Build pack inspection tool" ${PROJECT_IS_TOP_LEVEL})
 option(JSONUI_BUILD_WEB_PREVIEW "Build the WebAssembly editor (requires Emscripten)" OFF)
 include(cmake/Dependencies.cmake)
@@ -32,6 +33,10 @@ add_library(jsonui STATIC
     src/layout/Placement.cpp
     src/layout/WidgetVisuals.cpp
     src/layout/Sliders.cpp)
+# STB implementation macros must stay in their own translation units even when
+# an embedding project enables unity builds.
+set_source_files_properties(src/render/Image.cpp src/text/Fonts.cpp
+    PROPERTIES SKIP_UNITY_BUILD_INCLUSION ON)
 add_library(jsonui::jsonui ALIAS jsonui)
 target_compile_features(jsonui PUBLIC cxx_std_23)
 set_target_properties(jsonui PROPERTIES POSITION_INDEPENDENT_CODE ON)
@@ -51,6 +56,14 @@ if(JSONUI_BUILD_TOOLS)
     target_link_libraries(jsonui-render PRIVATE jsonui::jsonui)
     add_executable(jsonui-example examples/basic.cpp)
     target_link_libraries(jsonui-example PRIVATE jsonui::jsonui)
+endif()
+
+if(JSONUI_BUILD_TESTS AND NOT EMSCRIPTEN)
+    enable_testing()
+    add_executable(jsonui-image-host-link-test tests/ImageHostLink.cpp)
+    target_link_libraries(jsonui-image-host-link-test PRIVATE jsonui::jsonui)
+    target_include_directories(jsonui-image-host-link-test SYSTEM PRIVATE "${stb_SOURCE_DIR}")
+    add_test(NAME jsonui-image-host-link COMMAND jsonui-image-host-link-test)
 endif()
 
 if(JSONUI_BUILD_WEB_PREVIEW)

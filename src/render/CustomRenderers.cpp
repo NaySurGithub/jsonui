@@ -5,7 +5,6 @@
 #include <jsonui/sprite.hpp>
 
 #include <qrcodegen.hpp>
-#include <stb_image.h>
 
 #include <algorithm>
 #include <cmath>
@@ -640,27 +639,7 @@ bool animated_gif(custom_context& c) {
             std::ifstream in(*file, std::ios::binary);
             std::vector<unsigned char> bytes((std::istreambuf_iterator<char>(in)),
                                              std::istreambuf_iterator<char>());
-            int* delays = nullptr;
-            int w = 0, h = 0, frames = 0, comp = 0;
-            if (!bytes.empty() && bytes.size() < (64u << 20))
-                if (auto* data = stbi_load_gif_from_memory(bytes.data(), static_cast<int>(bytes.size()),
-                                                           &delays, &w, &h, &frames, &comp, 4)) {
-                    auto gif = std::make_shared<gif_frames>();
-                    const std::size_t stride = std::size_t(w) * std::size_t(h) * 4;
-                    for (int i = 0; i < frames; ++i) {
-                        image frame;
-                        frame.width = w;
-                        frame.height = h;
-                        frame.rgba.assign(data + stride * std::size_t(i), data + stride * std::size_t(i + 1));
-                        gif->frames.push_back(std::move(frame));
-                        const int delay = delays && delays[i] > 0 ? delays[i] : 100;
-                        gif->delays_ms.push_back(delay);
-                        gif->total_ms += delay;
-                    }
-                    stbi_image_free(data);
-                    stbi_image_free(delays);
-                    c.state.gif = std::move(gif);
-                }
+            c.state.gif = decode_gif(bytes);
         }
     }
     if (!c.state.gif || c.state.gif->frames.empty())
