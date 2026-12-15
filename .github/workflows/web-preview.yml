@@ -62,6 +62,10 @@ jobs:
           cp dependencies/conduit/LICENSE build-web/site/LICENSE-conduit.txt
           if [ -f build-web/_deps/glaze-src/LICENSE ]; then cp build-web/_deps/glaze-src/LICENSE build-web/site/LICENSE-glaze.txt; fi
           printf '{"jsonui":"%s","conduit":"%s"}\n' "$GITHUB_SHA" "$(git -C dependencies/conduit rev-parse HEAD)" > build-web/site/version.json
+      - name: Smoke-test the assembled preview in Chromium
+        run: |
+          node tools/preview/node_modules/playwright/cli.js install --with-deps chromium
+          node tools/preview/tests/browser-smoke.mjs build-web/site
       - uses: actions/upload-artifact@v4
         with:
           name: jsonui-web

@@ -1,11 +1,9 @@
-import createModule from './jsonui-preview.js';
 import { zipReader } from './zip.js';
 import { createEditor } from './editor.js';
 import { MinecraftFonts, fontKind } from './fonts.js';
 import { createMonacoEditor } from './monaco-editor.js';
 import { packEntries, validRelative, previewRaster, caseIndex, casePath } from './pack-import.js';
 import { hostPayload } from './preview-data.js';
-import { localUiArchive } from './preview-config.js';
 import { createWasmBridge } from './wasm-bridge.js';
 const $ = id => document.getElementById(id);
 const canvas = $('canvas');
@@ -17,29 +15,34 @@ const lowMemoryDevice = touchDevice || (navigator.deviceMemory && navigator.devi
 const ctx = surface.getContext('2d', { willReadFrequently: true });
 const status = message => $('status').textContent = message;
 const diag = message => $('diagnostics').textContent = String(message);
-let module;
-try {
-    module = await createModule({ canvas, printErr: console.warn });
-} catch (error) {
-    status('WebAssembly failed to start');
-    diag(error.message);
-    $('empty').textContent = 'The JSON UI engine could not start. Check the deployment and browser console.';
-    $('empty').hidden = false;
-    throw error;
+let module, fs, bridge;
+let engineStopped = true, engineStarting = true;
+let engineError = 'WebAssembly is starting';
+const call = (...args) => {
+    if (engineStopped || !bridge) throw Error(engineError);
+    return bridge(...args);
+};
+function setAssetControls(enabled) {
+    for (const id of ['asset-retry', 'font-files', 'texture-files', 'folder', 'archive', 'vanilla', 'fonts', 'demo'])
+        $(id).disabled = !enabled;
 }
-const fs = module.FS;
-let engineStopped = false;
-const call = createWasmBridge(module, error => {
+function stopEngine(error) {
     engineStopped = true;
-    runtimeError = error.message;
+    engineStarting = false;
+    engineError = error?.message || String(error);
+    runtimeError = engineError;
     playing = false;
     dirty = false;
-    setCompileState(error.message, 'error');
-    status('Engine stopped · your source is still editable');
-    $('empty').textContent = 'The WebAssembly engine stopped. Download your edits and reload the editor.';
+    setAssetControls(false);
+    setCompileState(engineError, 'error');
+    status('Engine unavailable · source is still editable');
+    assetStatus('Engine unavailable · download edits before reloading');
+    $('empty').textContent = `${engineError} Download your source before reloading the page.`;
     $('empty').hidden = false;
+    setRenderer('software', 'Engine unavailable');
     updateDiagnostics();
-});
+    console.error('JSON UI engine:', error);
+}
 const fail = () => {
     throw Error(call('error', 'string') || 'jsonui operation failed');
 };
@@ -79,12 +82,12 @@ let sourceEditor = createEditor({
         scheduleCompile();
     }
 });
-module.copyUiPixels = destination => {
+function copyUiPixels(destination) {
     if (!pendingPixels || destination.byteLength !== pendingPixels.byteLength)
         return false;
     destination.set(pendingPixels);
     return true;
-};
+}
 const events = [];
 const phaseNames = ['press', 'release', 'activate', 'cancel', 'focus', 'blur', 'text', 'scroll', 'change', 'hover enter', 'hover leave'];
 function write(path, bytes) {
@@ -397,6 +400,10 @@ function setEntries(choices, name) {
 
 function compileDocument(preferred = '') {
     clearTimeout(compileTimer);
+    if (engineStopped) {
+        setCompileState(engineStarting ? 'Waiting for WebAssembly...' : engineError, engineStarting ? 'pending' : 'error');
+        return false;
+    }
     let raw;
     try {
         raw = call('compile', 'string', ['string', 'string', 'string', 'string'],
@@ -433,6 +440,10 @@ function compileDocument(preferred = '') {
 
 function scheduleCompile() {
     clearTimeout(compileTimer);
+    if (engineStopped) {
+        setCompileState(engineStarting ? 'Waiting for WebAssembly...' : engineError, engineStarting ? 'pending' : 'error');
+        return;
+    }
     setCompileState($('live').checked ? 'Waiting for edits...' : 'Unsaved changes · Run to preview', 'pending');
     if ($('live').checked && !busy)
         compileTimer = setTimeout(() => compileDocument(), 320);
@@ -533,6 +544,7 @@ function openDefinition(name) {
 }
 
 function apply() {
+    if (engineStopped) return compileDocument();
     if (!selected || $('compile-state').dataset.state === 'error' || $('compile-state').dataset.state === 'pending')
         return compileDocument();
     let payload;
@@ -770,8 +782,8 @@ async function downloadFonts() {
     return fontFallbackTask;
 }
 
-module.measureUiText = (text, scale, font) => minecraftFonts.layout(ctx, text, scale, font, '#ffffff').width;
-module.uiLineHeight = (scale, font) => (font === 1 ? 11 : 10) * scale;
+const measureUiText = (text, scale, font) => minecraftFonts.layout(ctx, text, scale, font, '#ffffff').width;
+const uiLineHeight = (scale, font) => (font === 1 ? 11 : 10) * scale;
 
 function rgb(color) {
     const c = Array.isArray(color) ? color : [1, 1, 1, 1];
@@ -785,7 +797,7 @@ function text(node) {
     const factor = Number(p.font_scale_factor ?? 1);
     const scale = (Number.isFinite(factor) ? Math.max(0, Math.min(factor, 64)) : 1) * ({ small: .5, large: 2, extra_large: 4 }[p.font_size] || 1);
     if (scale <= 0) return;
-    const lh = module.uiLineHeight(scale, font);
+    const lh = uiLineHeight(scale, font);
     const padding = (Number.isFinite(Number(p.line_padding)) ? Number(p.line_padding) : 0) * scale;
     const color = '#' + rgb(p.color).map(c => c.toString(16).padStart(2, '0')).join('');
     const lines = node.lines?.length ? node.lines : String(node.text || '').split('\n');
@@ -1376,37 +1388,58 @@ canvas.addEventListener('webglcontextlost', event => {
     dirty = true;
 });
 roots = ['/custom', '/vanilla', '/demo'];
-try {
-    fs.mkdirTree('/custom');
-    fs.mkdirTree('/vanilla');
-    load();
-    setDocument(JSON.stringify(starter, null, 4), 'untitled.json', 'preview.main');
-    void prepareAssets();
-    const initialTemplates = async () => {
-        if (localUiArchive) {
-            try {
-                const response = await fetch('./vanilla-ui.zip');
-                if (!response.ok) throw Error(`Local UI archive: ${response.status}`);
-                await openArchive(new File([await response.blob()], 'vanilla-ui.zip'));
-                return;
-            } catch (error) {
-                packDiagnostics.push(error.message);
-                updateDiagnostics();
-            }
+// Source editing is independent of the WASM module and optional assets. Seed the
+// document before awaiting anything that might fail (including the module import).
+setAssetControls(false);
+setDocument(JSON.stringify(starter, null, 4), 'untitled.json', 'preview.main');
+async function initialTemplates() {
+    const config = await import('./preview-config.js').catch(() => ({ localUiArchive: false }));
+    if (config.localUiArchive) {
+        try {
+            const response = await fetch('./vanilla-ui.zip');
+            if (!response.ok) throw Error(`Local UI archive: ${response.status}`);
+            await openArchive(new File([await response.blob()], 'vanilla-ui.zip'));
+            return;
+        } catch (error) {
+            if (engineStopped) return;
+            packDiagnostics.push(error.message);
+            updateDiagnostics();
         }
-        await downloadVanilla();
-    };
+    }
+    await downloadVanilla();
+}
+async function startEngine() {
+    try {
+        const { default: createModule } = await import('./jsonui-preview.js');
+        module = await createModule({ canvas, printErr: console.warn, copyUiPixels, measureUiText });
+        // Attach callbacks after initialization as well, for modularized builds.
+        module.copyUiPixels = copyUiPixels;
+        module.measureUiText = measureUiText;
+        bridge = createWasmBridge(module, stopEngine);
+        fs = module.FS;
+        if (!fs || typeof fs.mkdirTree !== 'function' || typeof fs.writeFile !== 'function')
+            throw Error('WebAssembly filesystem export missing; rebuild the preview.');
+        fs.mkdirTree('/custom');
+        fs.mkdirTree('/vanilla');
+        engineStopped = false;
+        engineStarting = false;
+        load();
+        if (engineStopped) return;
+        setAssetControls(true);
+    } catch (error) {
+        if (engineStarting || !engineStopped) stopEngine(error);
+        return;
+    }
+    // Optional packs/fonts must not stop an otherwise working editor.
+    void prepareAssets();
     void initialTemplates().catch(error => {
+        if (engineStopped) return;
         packDiagnostics.push(`Vanilla UI unavailable: ${error.message}. Import a UI ZIP to work offline.`);
         updateDiagnostics();
         status('Standalone editor · import UI ZIP or retry vanilla');
     });
-} catch (error) {
-    status('Could not initialize the editor');
-    compileError = error.message;
-    setCompileState(error.message, 'error');
-    updateDiagnostics();
 }
+void startEngine();
 requestAnimationFrame(tick);
 
 if (nativeEditor) {

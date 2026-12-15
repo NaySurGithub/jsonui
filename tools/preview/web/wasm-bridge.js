@@ -1,6 +1,12 @@
 // ccall's string arguments are copied onto Emscripten's fixed-size C stack.
 // JSON UI documents and host data can be megabytes; use owned heap buffers instead.
 export function createWasmBridge(module, onFatal = () => {}) {
+    // Do not depend on Module.HEAPU8: modularized Emscripten builds need not
+    // expose their heap views. The exported writer always uses the current heap.
+    for (const name of ['_malloc', '_free', 'stringToUTF8', 'ccall']) {
+        if (typeof module?.[name] !== 'function')
+            throw Error(`WebAssembly bridge missing ${name}; rebuild and deploy the matching preview JS and WASM files.`);
+    }
     const encoder = new TextEncoder();
     let failure;
     return function call(name, returnType, types = [], values = []) {
@@ -10,13 +16,12 @@ export function createWasmBridge(module, onFatal = () => {}) {
             const args = values.map((value, index) => {
                 if (types[index] !== 'string') return value;
                 if (value == null) return 0;
-                const bytes = encoder.encode(String(value));
-                const ptr = module._malloc(bytes.length + 1);
+                const text = String(value);
+                const size = encoder.encode(text).length + 1;
+                const ptr = module._malloc(size);
                 if (!ptr) throw Error('Not enough WebAssembly memory for the document');
                 buffers.push(ptr);
-                // _malloc may grow memory and invalidate the previous HEAPU8 view.
-                module.HEAPU8.set(bytes, ptr);
-                module.HEAPU8[ptr + bytes.length] = 0;
+                module.stringToUTF8(text, ptr, size);
                 return ptr;
             });
             return module.ccall(`jsonui_preview_${name}`, returnType,

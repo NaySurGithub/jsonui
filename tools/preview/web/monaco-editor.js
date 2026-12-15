@@ -113,24 +113,35 @@ export async function createMonacoEditor(options) {
         provider.dispose();
         throw error;
     }
+    // Keep the fallback editor attached until Monaco's setup has completed.
+    // Remeasure after CSS and fonts settle, including browser zoom and monitor DPR changes.
+    let replacing = false;
+    const relayout = () => { monaco.editor.remeasureFonts?.(); editor.layout(); };
+    try {
+        editor.onDidChangeModelContent(() => {
+            if (!replacing)
+                onChange(model.getValue());
+        });
+        editor.onDidChangeCursorPosition(event => {
+            const { lineNumber, column } = event.position;
+            cursor.textContent = `Ln ${lineNumber}, Col ${column}`;
+        });
+        editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.Enter, onRun);
+        editor.layout();
+        window.addEventListener('resize', relayout);
+    } catch (error) {
+        window.removeEventListener('resize', relayout);
+        editor.dispose();
+        model.dispose();
+        provider.dispose();
+        mount.remove();
+        throw error;
+    }
     for (const child of [...element.children]) {
         if (child !== mount)
             child.remove();
     }
-    // Remeasure after CSS and fonts settle, including browser zoom and monitor DPR changes.
-    const relayout = () => { monaco.editor.remeasureFonts(); editor.layout(); };
-    document.fonts?.ready.then(relayout);
-    window.addEventListener('resize', relayout);
-    let replacing = false;
-    editor.onDidChangeModelContent(() => {
-        if (!replacing)
-            onChange(model.getValue());
-    });
-    editor.onDidChangeCursorPosition(event => {
-        const { lineNumber, column } = event.position;
-        cursor.textContent = `Ln ${lineNumber}, Col ${column}`;
-    });
-    editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.Enter, onRun);
+    document.fonts?.ready.then(relayout).catch(error => console.warn('Monaco font layout:', error));
     return {
         get value() { return model.getValue(); },
         set value(text) {

@@ -33,11 +33,15 @@ target_link_options(jsonui-preview PRIVATE
     -sFORCE_FILESYSTEM=1 -sMIN_WEBGL_VERSION=2 -sMAX_WEBGL_VERSION=2
     -sINITIAL_MEMORY=67108864 -sMAXIMUM_MEMORY=1073741824
     -sSTACK_SIZE=8388608 -sSTACK_OVERFLOW_CHECK=2
-    "-sEXPORTED_RUNTIME_METHODS=['FS','ccall']" "-sEXPORTED_FUNCTIONS=['_main','_malloc','_free']"
+    "-sEXPORTED_RUNTIME_METHODS=['FS','ccall','stringToUTF8']" "-sEXPORTED_FUNCTIONS=['_main','_malloc','_free']"
     "--preload-file" "${CMAKE_CURRENT_SOURCE_DIR}/examples/demo@/demo")
 set_target_properties(jsonui-preview PROPERTIES SUFFIX ".js" RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/site")
-add_custom_command(TARGET jsonui-preview POST_BUILD COMMAND ${CMAKE_COMMAND} -E copy_directory
-    "${CMAKE_CURRENT_SOURCE_DIR}/tools/preview/web" "${CMAKE_BINARY_DIR}/site")
+# Refresh web sources even if only JS/CSS changed and the executable does not relink.
+add_custom_target(jsonui-preview-web-assets
+    COMMAND ${CMAKE_COMMAND} -E copy_directory
+        "${CMAKE_CURRENT_SOURCE_DIR}/tools/preview/web" "${CMAKE_BINARY_DIR}/site"
+    VERBATIM)
+add_dependencies(jsonui-preview jsonui-preview-web-assets)
 # Optional local UI archive; this source bundle includes the supplied JSON-only fixture.
 set(JSONUI_PREVIEW_UI_ARCHIVE "${CMAKE_CURRENT_SOURCE_DIR}/tools/preview/assets/vanilla-ui.zip" CACHE FILEPATH "Local UI ZIP to preload in the editor (empty disables)")
 file(MAKE_DIRECTORY "${CMAKE_BINARY_DIR}/site")

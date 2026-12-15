@@ -3,6 +3,9 @@
     "version": "0.1.0",
     "private": true,
     "type": "module",
+    "devDependencies": {
+        "playwright": "1.52.0"
+    },
     "dependencies": {
         "esbuild": "0.25.5",
         "monaco-editor": "0.52.2"
