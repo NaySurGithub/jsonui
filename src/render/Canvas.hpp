@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 
 namespace jsonui::raster {
 
@@ -135,6 +136,27 @@ struct canvas {
         const int ty0 = std::clamp(static_cast<int>(std::floor(sy0)), 0, tex.height - 1);
         const int ty1 = std::clamp(static_cast<int>(std::ceil(sy1)) - 1, 0, tex.height - 1);
         const float texel_px = pw / std::fabs(src.width);
+        // Common sprite path: unmodified point-sampled texture, no tint/filter/shear.
+        // Preserve the exact source-over implementation for partially transparent pixels.
+        if (!bilinear && !grayscale && mode == sample_mode::color && shear_px == 0 &&
+            tint.r == 1.f && tint.g == 1.f && tint.b == 1.f && tint.a == 1.f) {
+            for (int y = area.y0; y < area.y1; ++y) {
+                const float fy = (static_cast<float>(y - box.y0) + .5f) / ph;
+                if (fy < 0 || fy > 1) continue;
+                const int sy = std::clamp(static_cast<int>(std::floor(src.y + fy * src.height)), ty0, ty1);
+                auto* dstPixel = img.rgba.data() + (std::size_t(y) * img.width + area.x0) * 4;
+                for (int x = area.x0; x < area.x1; ++x, dstPixel += 4) {
+                    const float fx = (static_cast<float>(x - box.x0) + .5f) / pw;
+                    if (fx < 0 || fx >= 1) continue;
+                    const int sx = std::clamp(static_cast<int>(std::floor(src.x + fx * src.width)), tx0, tx1);
+                    const auto* srcPixel = tex.pixel(sx, sy);
+                    if (srcPixel[3] == 255) std::memcpy(dstPixel, srcPixel, 4);
+                    else if (srcPixel[3] != 0)
+                        blend(dstPixel, srcPixel[0] / 255.f, srcPixel[1] / 255.f, srcPixel[2] / 255.f, srcPixel[3] / 255.f);
+                }
+            }
+            return;
+        }
         const auto fetch = [&](int x, int y, float out[4]) {
             x = std::clamp(x, tx0, tx1);
             y = std::clamp(y, ty0, ty1);

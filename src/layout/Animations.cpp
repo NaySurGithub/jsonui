@@ -502,6 +502,14 @@ void Evaluator::ApplyAnimations(LNode& n, const std::string& instanceKey, const 
     if (!services.anim || !n.src)
         return;
     services.anim->evaluatedAnimationOwners.insert(instanceKey);
+    const auto isTrack = [](const json::Value* v) {
+        return v && ((v->IsString() && v->StringOrEmpty().starts_with('@')) ||
+                     (v->IsObject() && v->Find("anim_type")));
+    };
+    constexpr const char* properties[] = {"alpha", "offset", "size", "uv", "color", "clip_ratio"};
+    if (!n.Get("anims") && std::none_of(std::begin(properties), std::end(properties),
+                                      [&](const char* name) { return isTrack(n.Get(name)); }))
+        return;
     std::unordered_set<std::string> seen;
     std::unordered_map<std::string, json::Value> out;
     std::unordered_map<std::string, uint64_t> priorities;
@@ -554,7 +562,7 @@ void Evaluator::ApplyAnimations(LNode& n, const std::string& instanceKey, const 
     }
 }
 
-std::string Evaluator::AnimKey(const LNode& n) const {
+const std::string& Evaluator::AnimKey(const LNode& n) const {
     return n.instanceKey.empty() ? n.id : n.instanceKey;
 }
 

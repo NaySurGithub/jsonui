@@ -20,7 +20,10 @@
 namespace jsonui::engine::layout {
 namespace {
 std::string EscapeKey(std::string_view value) {
+    if (value.find_first_of("%|:\n") == std::string_view::npos)
+        return std::string(value);
     std::string result;
+    result.reserve(value.size());
     for (char c : value) {
         switch (c) {
         case '%':
@@ -56,6 +59,32 @@ Collection Evaluator::Row(const std::string& name, int index) const {
 Evaluator::Evaluator(const UiData& data, const UiServices& services) : data(data), services(services) {
 }
 
+bool Evaluator::Global(const std::string& name, json::Value& out) const {
+    if (!services.cacheHostReads)
+        return data.Global(name, out);
+    if (const auto it = globals.find(name); it != globals.end()) {
+        if (!it->second)
+            return false;
+        out = *it->second;
+        return true;
+    }
+    const bool found = data.Global(name, out);
+    if (globals.size() < 4096)
+        globals.emplace(name, found ? std::optional<json::Value>(out) : std::nullopt);
+    return found;
+}
+
+int Evaluator::CollectionSize(const std::string& name) const {
+    if (!services.cacheHostReads)
+        return data.CollectionSize(name);
+    if (const auto it = collectionSizes.find(name); it != collectionSizes.end())
+        return it->second;
+    const int count = data.CollectionSize(name);
+    if (collectionSizes.size() < 4096)
+        collectionSizes.emplace(name, count);
+    return count;
+}
+
 std::unique_ptr<LNode> Evaluator::Instantiate(const Node& node,
                                               const std::vector<Collection>& outerCollections,
                                               const Vars* factoryVars, int parentLayer, float inheritedAlpha,
@@ -70,11 +99,16 @@ std::unique_ptr<LNode> Evaluator::Instantiate(const Node& node,
     n->id = runtimeName ? runtimeName : node.name;
     NameScope scope{activeScope, n.get()};
     ScopeGuard guard{activeScope, scope};
-    scope.names[n->id] = n.get();
-    scope.names[node.name] = n.get();
     const auto finish = [&]() -> std::unique_ptr<LNode> {
         if (scope.parent) {
+            // The owner is implicit in its scope. Only materialize aliases when
+            // propagating to the parent; a descendant can shadow the source name.
+            if (node.name != n->id && !scope.names.contains(node.name))
+                scope.parent->names.insert_or_assign(node.name, n.get());
 
+            // Move non-conflicting entries without allocating or copying names at every depth.
+            // Conflicting names still follow the original last-child-wins ordering.
+            scope.parent->names.merge(scope.names);
             for (const auto& [name, ptr] : scope.names)
                 scope.parent->names.insert_or_assign(name, ptr);
             scope.parent->names.insert_or_assign(n->id, n.get());
@@ -83,14 +117,21 @@ std::unique_ptr<LNode> Evaluator::Instantiate(const Node& node,
         return std::move(n);
     };
 
-    std::vector<Collection> scoped = outerCollections;
+    // Only copy the inherited collection chain when this control changes it.
+    std::optional<std::vector<Collection>> scoped;
+    const auto extend = [&]() -> std::vector<Collection>& {
+        if (!scoped)
+            scoped.emplace(outerCollections);
+        return *scoped;
+    };
     if (const json::Value* cn = node.props.Find("collection_name");
         cn && cn->IsString() && !cn->StringOrEmpty().empty() && node.type != "grid") {
-        if (scoped.empty() || scoped.back().name != cn->StringOrEmpty())
-            scoped.push_back(
-                Row(cn->StringOrEmpty(), data.CollectionSize(cn->StringOrEmpty()) == 1 ? 0 : -1));
+        if (outerCollections.empty() || outerCollections.back().name != cn->StringOrEmpty())
+            extend().push_back(
+                Row(cn->StringOrEmpty(), CollectionSize(cn->StringOrEmpty()) == 1 ? 0 : -1));
     }
     if (const json::Value* ci = node.props.Find("collection_index"); ci && ci->IsNumber()) {
+        auto& chain = extend();
         std::string collection;
         if (const auto* cn = node.props.Find("collection_name"); cn && cn->IsString())
             collection = cn->StringOrEmpty();
@@ -100,24 +141,24 @@ std::unique_ptr<LNode> Evaluator::Instantiate(const Node& node,
                 const auto* name = binding.Find("binding_collection_name");
                 if (type &&
                     (type->StringOr("") == "collection_details" ||
-                     (scoped.empty() && type->StringOr("") == "collection")) &&
+                     (chain.empty() && type->StringOrEmpty() == "collection")) &&
                     name && name->IsString()) {
                     collection = name->StringOrEmpty();
                     break;
                 }
             }
         const int index = static_cast<int>(std::clamp(ci->NumberOr(), -1.0, 1048576.0));
-        auto found = std::find_if(scoped.rbegin(), scoped.rend(), [&](const Collection& c) {
+        auto found = std::find_if(chain.rbegin(), chain.rend(), [&](const Collection& c) {
             return collection.empty() || c.name == collection;
         });
-        if (found != scoped.rend()) {
+        if (found != chain.rend()) {
             const std::string name = found->name;
-            scoped.push_back(Row(name, index));
+            chain.push_back(Row(name, index));
         } else if (!collection.empty()) {
-            scoped.push_back(Row(collection, index));
+            chain.push_back(Row(collection, index));
         }
     }
-    const std::vector<Collection>& collections = scoped;
+    const std::vector<Collection>& collections = scoped ? *scoped : outerCollections;
     if (!collections.empty()) {
         n->collection = collections.back().name;
         n->index = collections.back().index;
@@ -302,6 +343,7 @@ std::unique_ptr<LNode> Evaluator::Instantiate(const Node& node,
                            parentVisible && n->visible, nullptr, false, generatedScope);
     };
     const auto childCount = node.children.size();
+    n->kids.reserve(childCount);
     const auto& order = [&]() -> const std::vector<std::size_t>& {
         if (node.hasBindingPlan || childCount < 2)
             return node.childBindingOrder;
@@ -348,7 +390,7 @@ std::unique_ptr<LNode> Evaluator::Instantiate(const Node& node,
         const std::string collection = n->Str("collection_name");
         int count = std::max(0, cols * rows);
         if (!collection.empty())
-            count = std::min(count, data.CollectionSize(collection));
+            count = std::min(count, CollectionSize(collection));
 
         if (const std::string rescale = n->Str("grid_rescaling_type");
             rescale == "horizontal" || rescale == "vertical") {
@@ -360,10 +402,11 @@ std::unique_ptr<LNode> Evaluator::Instantiate(const Node& node,
             if (collection.empty())
                 count = std::max(0, maxItems);
             else
-                count = maxItems >= 0 ? std::min(maxItems, data.CollectionSize(collection))
-                                      : data.CollectionSize(collection);
+                count = maxItems >= 0 ? std::min(maxItems, CollectionSize(collection))
+                                      : CollectionSize(collection);
         }
         count = std::clamp(count, 0, 16384);
+        n->kids.reserve(n->kids.size() + static_cast<size_t>(count));
         for (int i = 0; i < count; i++) {
             std::vector<Collection> inner = collections;
             if (!collection.empty())
@@ -483,13 +526,16 @@ std::unique_ptr<LNode> Evaluator::Instantiate(const Node& node,
                         auto scope = GeneratedKey(generatedScope, "factory", name, item.id);
                         const auto duplicate = occurrences[scope + "|" + EscapeKey(logical)]++;
                         scope = GeneratedKey(scope, "instance", logical, std::to_string(duplicate));
-                        Vars combined = vars ? *vars : Vars{};
-                        for (const auto& [key, val] : item.vars)
-                            combined.insert_or_assign(key, val);
+                        std::optional<Vars> combined;
+                        if (!item.vars.empty()) {
+                            combined.emplace(vars ? *vars : Vars{});
+                            for (const auto& [key, val] : item.vars)
+                                combined->insert_or_assign(key, val);
+                        }
                         auto tmpl = compile(entry);
                         if (!tmpl)
                             break;
-                        auto kid = Instantiate(*tmpl, inner, &combined, n->layer, n->descendantAlpha,
+                        auto kid = Instantiate(*tmpl, inner, combined ? &*combined : vars, n->layer, n->descendantAlpha,
                                                n->enabled, parentVisible && n->visible,
                                                name == "chat_item_factory" ? "chat_grid_item" : nullptr,
                                                false, scope);

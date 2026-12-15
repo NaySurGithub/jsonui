@@ -5,7 +5,7 @@ import { createMonacoEditor } from './monaco-editor.js';
 import { packEntries, validRelative, previewRaster, caseIndex, casePath } from './pack-import.js';
 import { hostPayload, platformForProfile } from './preview-data.js';
 import { createWasmBridge, createFrameReader } from './wasm-bridge.js';
-import { runtimeFontPlan, fontResourcePath, needsMinecraftBitmap, bitmapProviders, javaFontVersion, javaFontCache, notoFontUrl, isSaveShortcut } from './runtime-assets.js';
+import { runtimeFontPlan, fontResourcePath, needsMinecraftBitmap, bitmapProviders, javaFontVersion, javaFontCache, notoFontUrl, fetchThemeFonts, isSaveShortcut } from './runtime-assets.js';
 const $ = id => document.getElementById(id);
 const surface = $('surface');
 const stage = $('stage');
@@ -14,7 +14,8 @@ const nativeEditor = touchDevice;
 const lowMemoryDevice = touchDevice || (navigator.deviceMemory && navigator.deviceMemory <= 4);
 const ctx = surface.getContext('2d', { willReadFrequently: true });
 const status = message => $('status').textContent = message;
-const diag = message => $('diagnostics').textContent = String(message);
+const setText = (id, value) => { const el = $(id); if (el.textContent !== value) el.textContent = value; };
+const diag = message => setText('diagnostics', String(message));
 let module, fs, bridge, readFrame;
 let engineStopped = true, engineStarting = true;
 let engineError = 'WebAssembly is starting';
@@ -50,7 +51,7 @@ const fail = () => {
 const bitmapCache = new Map();
 const pending = new Map();
 const downloads = new Map();
-let fontFallbackTask, assetPreparationTask;
+let fontFallbackTask, assetPreparationTask, themeFontTask;
 let fontDescription = 'Built-in fallback bitmap font';
 let currentPlatform = '';
 let manifest, assetPaths = new Set(), assetCase = new Map(), roots = [], definitionRoots = [], definitions = [];
@@ -176,11 +177,32 @@ function hasPrimaryBitmap() {
     return !!fontAsset(['font/default8.png', 'font/default8.tga', 'texts/en_US/font/default8.png', 'texts/en_US/font/default8.tga']);
 }
 
+async function downloadThemeFonts() {
+    if (themeFontTask) return themeFontTask;
+    themeFontTask = (async () => {
+        const results = await fetchThemeFonts({
+            fetchAsset: cachedFetch,
+            hasFont: font => fs.analyzePath(`/fonts/${font.name}`).exists,
+            writeFont: (font, bytes) => {
+                if (!engineStopped) write(`/fonts/${font.name}`, bytes);
+            }
+        });
+        if (engineStopped) return;
+        if (results.some(result => result.status === 'fulfilled' && result.value)) loadFonts();
+        for (const result of results) if (result.status === 'rejected')
+            assetDiagnostics.push(`Minecraft theme font: ${result.reason?.message || result.reason}`);
+        updateDiagnostics();
+    })().finally(() => { themeFontTask = undefined; });
+    return themeFontTask;
+}
+
 // Optional font resources must never hold startup or template loading hostage.
 // Fetch the primary bitmap first, then other pages/languages in the background.
 async function prepareAssets() {
     if (assetPreparationTask) return assetPreparationTask;
     assetPreparationTask = (async () => {
+        // Independent from the Bedrock index and Java client download, including on mobile.
+        const theme = downloadThemeFonts();
         let plan = { primary: [], additional: [], language: [] }, failed = 0;
         try {
             await ensureAssetIndex();
@@ -212,7 +234,7 @@ async function prepareAssets() {
                 } catch (error) { console.warn('Optional smooth font:', error); }
             }
         })();
-        const results = await Promise.allSettled([fallback, extra]);
+        const results = await Promise.allSettled([fallback, extra, theme]);
         for (const result of results) if (result.status === 'rejected') assetDiagnostics.push(`Runtime font assets: ${result.reason?.message || result.reason}`);
         if (engineStopped) return;
         loadFonts();
@@ -344,7 +366,6 @@ async function addPack(entries, name) {
     packNames.set(pack, name);
     try {
         load();
-        loadFonts();
         for (const texture of textures)
             localTextures.add(texture);
         remoteFailures.clear();
@@ -515,7 +536,7 @@ function load() {
         return option;
     }));
     status(definitions.length ? `${definitions.length} templates loaded` : 'Standalone editor');
-    loadFonts();
+    loadFonts(false);
     if (sourceEditor.value.trim())
         compileDocument();
     updateDiagnostics();
@@ -706,9 +727,9 @@ function fontAsset(names) {
 
 // Fonts are rendered by the engine from the asset roots (font/default8.png, glyph_XX.png,
 // ascii_sga.png, font_metadata.json, emoticons.json, smooth/*, TrueType files).
-function loadFonts() {
+function loadFonts(reload = true) {
     if (engineStopped) return fontDescription;
-    const description = call('reload_fonts', 'string') || fontDescription;
+    const description = call(reload ? 'reload_fonts' : 'font_description', 'string') || fontDescription;
     const primary = fontAsset(['font/default8.png', 'font/default8.tga', 'texts/en_US/font/default8.png', 'texts/en_US/font/default8.tga']);
     fontDescription = primary?.startsWith('/vanilla/') ? `Minecraft Bedrock bitmap · ${description}` :
         primary?.startsWith('/javafont/') ? `Minecraft Java bitmap (Bedrock layout) · ${description}` :
@@ -848,8 +869,8 @@ function sizeCanvas(raster) {
 
 function setRenderer(name, detail) {
     stage.dataset.renderer = name;
-    $('renderer').textContent = detail;
-    $('renderer').title = detail;
+    setText('renderer', detail);
+    if ($('renderer').title !== detail) $('renderer').title = detail;
 }
 
 function placeholder(node, label) {
@@ -878,11 +899,10 @@ function placeholder(node, label) {
     return true;
 }
 
-function paint(scene, width, height, guiScale) {
+function paint(scene, width, height, raster) {
     if (stage.clientWidth < 2 || stage.clientHeight < 2) return;
     virtualWidth = width;
     virtualHeight = height;
-    const raster = previewRaster(width, height, stage.clientWidth, stage.clientHeight, window.devicePixelRatio || 1, guiScale, $('pixel-perfect').checked, lowMemoryDevice ? 2048 : 4096);
     if (surface.width !== raster.width || surface.height !== raster.height) {
         surface.width = raster.width;
         surface.height = raster.height;
@@ -897,13 +917,12 @@ function paint(scene, width, height, guiScale) {
         }
     }
     // The engine rasterizes the frame (sprites, nine-slices, Bedrock text, carets) into WASM memory.
-    call('set_scale', null, ['number'], [raster.scale]);
     const ptr = call('render', 'number', ['number', 'number', 'number', 'number', 'number'],
         [raster.width, raster.height, raster.scale, performance.now() / 1000, $('guides').checked ? 1 : 0]);
     if (!ptr)
         fail();
     const size = raster.width * raster.height * 4;
-    const pixels = readFrame(ptr, size);
+    const pixels = readFrame(ptr, size, false); // consumed synchronously before another WASM call
     ctx.setTransform(1, 0, 0, 1, 0, 0);
     ctx.globalAlpha = 1;
     ctx.putImageData(new ImageData(pixels, raster.width, raster.height), 0, 0);
@@ -919,9 +938,9 @@ function paint(scene, width, height, guiScale) {
     const drawn = (stats.images || 0) + (stats.labels || 0);
     setRenderer('software', 'jsonui CPU rasterizer · WebAssembly');
     const count = `${scene.control_count ?? 0} controls · ${drawn} draws · ${stats.glyphs || 0} glyphs`;
-    $('draw-count').textContent = placeholders ? `${count} · ${placeholders} guides` : count;
-    $('font-state').textContent = fontDescription;
-    $('font-state').title = fontDescription;
+    setText('draw-count', placeholders ? `${count} · ${placeholders} guides` : count);
+    setText('font-state', fontDescription);
+    if ($('font-state').title !== fontDescription) $('font-state').title = fontDescription;
     const empty = $('empty');
     empty.hidden = drawn > 0 || placeholders > 0;
     if (!empty.hidden) {
@@ -950,11 +969,13 @@ function tick(now) {
         const width = Math.floor(Math.max(64, Math.min(4096, Number($('width').value) || 960)));
         const height = Math.floor(Math.max(64, Math.min(4096, Number($('height').value) || 540)));
         const scale = Number($('scale').value) || 1;
-        const raw = call('frame', 'string', ['number', 'number', 'number'], [width / scale, height / scale, playing ? dt : 0]);
+        const raster = previewRaster(width, height, stage.clientWidth, stage.clientHeight, dpr, scale, $('pixel-perfect').checked, lowMemoryDevice ? 2048 : 4096);
+        call('set_scale', null, ['number'], [raster.scale]);
+        const raw = call('frame_compact', 'string', ['number', 'number', 'number'], [width / scale, height / scale, playing ? dt : 0]);
         if (!raw)
             fail();
         frame = JSON.parse(raw);
-        paint(frame, width, height, scale);
+        paint(frame, width, height, raster);
         runtimeError = '';
         stage.dataset.renderState = 'ok';
         updateDiagnostics();
@@ -1241,7 +1262,7 @@ for (const button of document.querySelectorAll('[data-explorer]')) {
 }
 
 $('vanilla').onclick = () => run(downloadVanilla);
-$('fonts').onclick = () => run(downloadFonts);
+$('fonts').onclick = () => run(async () => { await prepareAssets(); });
 $('folder').onchange = event => run(async () => {
     await openFolder(event.target.files);
     event.target.value = '';
@@ -1416,7 +1437,12 @@ async function startEngine() {
     });
 }
 // Read-only hook for automated tests and debugging: the latest laid-out frame.
-globalThis.jsonuiPreviewFrame = () => frame;
+globalThis.jsonuiPreviewFrame = () => {
+    if (!frame || engineStopped || busy) return frame;
+    const scale = Number($('scale').value) || 1;
+    const raw = call('frame', 'string', ['number', 'number', 'number'], [virtualWidth / scale, virtualHeight / scale, 0]);
+    return raw ? JSON.parse(raw) : frame;
+};
 void startEngine();
 requestAnimationFrame(tick);
 

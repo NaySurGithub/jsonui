@@ -198,6 +198,7 @@ bool UiLibrary::Scan() {
     problems.clear();
     stamps.clear();
     watched.clear();
+    watchedJsonCount = 0;
 
     std::unordered_map<std::string, std::string> fileNamespaces;
     std::vector<std::string> registered;
@@ -227,6 +228,7 @@ bool UiLibrary::Scan() {
                 }
             }
         }
+        watchedJsonCount += found.size();
         std::ranges::sort(found);
         // Bedrock's registry can use different casing from an actual file. Prefer exact
         // spelling, and permit a case-only match only when it is unambiguous.
@@ -295,6 +297,9 @@ bool UiLibrary::Scan() {
                 if (packRoots)
                     registerPath(rel);
             }
+        const auto base = fs::weakly_canonical(root, ec);
+        if (ec)
+            continue;
         std::unordered_set<std::string> processed;
         for (const auto& rel : order) {
             const auto actual = resolve(rel);
@@ -305,9 +310,6 @@ bool UiLibrary::Scan() {
                 continue;
 
             const auto canonical = fs::weakly_canonical(path, ec);
-            if (ec)
-                continue;
-            const auto base = fs::weakly_canonical(root, ec);
             if (ec)
                 continue;
             const auto within = canonical.lexically_relative(base);
@@ -351,18 +353,6 @@ bool UiLibrary::Changed() const {
         if (Stamp(s.first) != s.second)
             return true;
     size_t count = 0;
-    size_t expected = 0;
-    for (const auto& [path, stamp] : stamps) {
-        if (fs::path(path).extension() != ".json")
-            continue;
-        for (const auto& root : watched) {
-            auto rel = fs::path(path).lexically_relative(fs::path(root));
-            if (!rel.empty() && *rel.begin() != "..") {
-                ++expected;
-                break;
-            }
-        }
-    }
     for (const std::string& root : watched) {
         std::error_code ec;
         for (fs::recursive_directory_iterator it(root, fs::directory_options::skip_permission_denied, ec),
@@ -371,7 +361,7 @@ bool UiLibrary::Changed() const {
             if (it->is_regular_file(ec) && it->path().extension() == ".json")
                 count++;
     }
-    return count != expected;
+    return count != watchedJsonCount;
 }
 
 const Vars& UiLibrary::GlobalVariables() {

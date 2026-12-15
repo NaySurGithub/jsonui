@@ -112,6 +112,7 @@ class UiLibrary {
     std::string globalsPath;
     std::vector<std::string> problems;
     std::vector<std::string> watched;
+    size_t watchedJsonCount = 0;
     std::vector<std::pair<std::string, uint64_t>> stamps;
 };
 

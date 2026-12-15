@@ -41,7 +41,8 @@ export function createWasmBridge(module, onFatal = () => {}) {
 }
 
 // The CPU renderer owns the framebuffer. Emscripten refreshes the exported
-// HEAPU8 after memory growth; never retain the view or return a live subarray.
+// HEAPU8 after memory growth. The optional zero-copy view is only for immediate
+// synchronous canvas upload, before another native call.
 export function createFrameReader(module) {
     const heapView = () => {
         const heap = module?.HEAPU8;
@@ -50,13 +51,14 @@ export function createFrameReader(module) {
         return heap;
     };
     heapView();
-    return (ptr, size) => {
+    return (ptr, size, copy = true) => {
         const heap = heapView();
         if (!Number.isSafeInteger(ptr) || ptr <= 0 || !Number.isSafeInteger(size) ||
             size <= 0 || ptr > heap.byteLength || size > heap.byteLength - ptr)
             throw Error(`WebAssembly framebuffer range is invalid (${ptr}, ${size}, heap ${heap.byteLength}).`);
-        // ImageData must own a stable copy even if a subsequent native call
-        // reallocates the framebuffer or grows WebAssembly.Memory.
+        // Default callers retain a stable copy across subsequent native calls.
+        if (!copy && heap.buffer instanceof ArrayBuffer)
+            return new Uint8ClampedArray(heap.buffer, heap.byteOffset + ptr, size);
         return new Uint8ClampedArray(heap.subarray(ptr, ptr + size));
     };
 }

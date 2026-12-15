@@ -32,7 +32,7 @@ void Evaluator::GridDimensions(const LNode& n, int& cols, int& rows) const {
         if (b->IsArray())
             v = *b;
         else if (b->IsString())
-            data.Global(b->StringOrEmpty(), v);
+            Global(b->StringOrEmpty(), v);
         if (v.IsArray() && v.ArrayOrEmpty().size() >= 2) {
             cols = dimension(v.ArrayOrEmpty()[0]);
             rows = dimension(v.ArrayOrEmpty()[1]);
@@ -112,7 +112,7 @@ void Evaluator::Intrinsic(LNode& n, float pw, const Dim& wd, float& iw, float& i
             style.wrap_width = Known(wrap) && wrap > 0 ? wrap : 0;
             style.gui_scale = services.guiScale;
             style.editing = n.bag.Find("#edit_display_text") != nullptr;
-            const auto layout = services.fonts->layout(plain, style);
+            const auto layout = services.fonts->layout_metrics(plain, style);
             iw = layout.width;
             ih = plain.empty() && !style.editing ? 0.f : layout.height;
             n.textLines = std::max<int>(1, static_cast<int>(layout.lines.size()));

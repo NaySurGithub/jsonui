@@ -93,6 +93,8 @@ class font_system {
     const std::string& locale() const noexcept;
 
     text_layout layout(std::string_view text, const text_style& style) const;
+    // Identical line wrapping/metrics, without generating render quads or edit stops.
+    text_layout layout_metrics(std::string_view text, const text_style& style) const;
     float measure(std::string_view text, const text_style& style) const;
 
     const image* page(int index) const noexcept;
@@ -103,6 +105,7 @@ class font_system {
     std::string description() const;
 
   private:
+    text_layout layout_impl(std::string_view text, const text_style& style, bool geometry) const;
     struct impl;
     std::unique_ptr<impl> p;
 };

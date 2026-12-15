@@ -36,6 +36,11 @@ class Evaluator {
     size_t instantiated = 0;
     const UiData& data;
     const UiServices& services;
+    mutable std::unordered_map<std::string, std::optional<json::Value>> globals;
+    mutable std::unordered_map<std::string, int> collectionSizes;
+    bool Global(const std::string& name, json::Value& out) const;
+    int CollectionSize(const std::string& name) const;
+
     std::unordered_map<std::string, std::pair<int, int>> imageSizes;
     std::unordered_map<std::string, int> radioIndices;
     std::unordered_map<const Node*, std::vector<std::size_t>> childOrders;
@@ -92,7 +97,7 @@ class Evaluator {
 
     void ApplyAnimations(LNode& n, const std::string& instanceKey, const Vars* vars);
 
-    std::string AnimKey(const LNode& n) const;
+    const std::string& AnimKey(const LNode& n) const;
 
     float AnimatedAlpha(const std::string& reference, std::string_view path) const;
 

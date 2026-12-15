@@ -310,7 +310,7 @@ EXPORT void jsonui_preview_invalidate() {
         active->invalidate();
 }
 
-EXPORT const char* jsonui_preview_frame(float width, float height, double dt) {
+static const char* preview_frame(float width, float height, double dt, bool detailed) {
     try {
         if (!active)
             return nullptr;
@@ -326,6 +326,15 @@ EXPORT const char* jsonui_preview_frame(float width, float height, double dt) {
         auto commands = value::MakeArray();
         for (const auto& draw : frame.draws) {
             const auto& c = frame.controls[draw.control_index];
+            // The CPU renderer consumes the native frame directly. JS only needs
+            // unresolved texture names and custom renderer guide rectangles.
+            if (!detailed && draw.kind != command_kind::image && draw.kind != command_kind::custom)
+                continue;
+            const auto* textureRef = draw.kind == command_kind::image ? c.properties.Find("texture") : nullptr;
+            const auto texture = textureRef && textureRef->IsString() && resources
+                ? resources->texture(textureRef->StringOrEmpty()) : std::nullopt;
+            if (!detailed && draw.kind == command_kind::image && texture)
+                continue;
             auto node = value::MakeObject();
             node.Set("kind", value(c.type));
             node.Set("path", value(c.path));
@@ -333,25 +342,36 @@ EXPORT const char* jsonui_preview_frame(float width, float height, double dt) {
             node.Set("clip", array(c.clip));
             node.Set("alpha", value(double(c.alpha)));
             node.Set("text", value(c.text));
-            node.Set("properties", c.properties);
+            if (detailed)
+                node.Set("properties", c.properties);
+            else {
+                auto properties = value::MakeObject();
+                if (const auto* r = c.properties.Find("renderer"))
+                    properties.Set("renderer", *r);
+                node.Set("properties", std::move(properties));
+            }
             node.Set("enabled", value(c.enabled));
-            auto lines = value::MakeArray();
-            for (const auto& line : c.lines)
-                lines.Push(value(line));
-            node.Set("lines", std::move(lines));
+            if (detailed) {
+                auto lines = value::MakeArray();
+                for (const auto& line : c.lines)
+                    lines.Push(value(line));
+                node.Set("lines", std::move(lines));
+            }
             if (draw.kind == command_kind::image) {
-                if (const auto* ref = c.properties.Find("texture"); ref && ref->IsString()) {
-                    node.Set("texture", *ref);
-                    if (auto tex = resources ? resources->texture(ref->StringOrEmpty()) : std::nullopt) {
-                        node.Set("file", value(tex->path.generic_string()));
-                        auto quads = value::MakeArray();
-                        for (const auto& quad : sprite_geometry(c, *tex)) {
-                            auto q = value::MakeObject();
-                            q.Set("dst", array(quad.destination));
-                            q.Set("src", array(quad.source));
-                            quads.Push(std::move(q));
+                if (textureRef && textureRef->IsString()) {
+                    node.Set("texture", *textureRef);
+                    if (texture) {
+                        node.Set("file", value(texture->path.generic_string()));
+                        if (detailed) {
+                            auto quads = value::MakeArray();
+                            for (const auto& quad : sprite_geometry(c, *texture)) {
+                                auto q = value::MakeObject();
+                                q.Set("dst", array(quad.destination));
+                                q.Set("src", array(quad.source));
+                                quads.Push(std::move(q));
+                            }
+                            node.Set("quads", std::move(quads));
                         }
-                        node.Set("quads", std::move(quads));
                     }
                 }
             }
@@ -373,6 +393,14 @@ EXPORT const char* jsonui_preview_frame(float width, float height, double dt) {
         error = e.what();
         return nullptr;
     }
+}
+
+EXPORT const char* jsonui_preview_frame(float width, float height, double dt) {
+    return preview_frame(width, height, dt, true);
+}
+
+EXPORT const char* jsonui_preview_frame_compact(float width, float height, double dt) {
+    return preview_frame(width, height, dt, false);
 }
 
 EXPORT const char* jsonui_preview_pointer(int phase, int pointer, float x, float y) {
@@ -491,10 +519,8 @@ EXPORT int jsonui_preview_platform(const char* name) {
 
 EXPORT const char* jsonui_preview_reload_fonts() {
     reload_fonts();
-    if (active) {
-        install_services(*active);
-        active->invalidate();
-    }
+    if (active)
+        install_services(*active); // font metrics changed; texture caches did not
     response = fonts->description();
     return response.c_str();
 }
@@ -511,23 +537,19 @@ EXPORT uint8_t* jsonui_preview_render(unsigned width, unsigned height, float sca
         if (!active || !width || !height || width > 8192 || height > 8192 || !(scale > 0))
             return nullptr;
         const auto& scene = active->layout(viewport);
-        framebuffer.assign(std::size_t(width) * height * 4, 0);
+        framebuffer.resize(std::size_t(width) * height * 4);
         image target;
         target.width = static_cast<int>(width);
         target.height = static_cast<int>(height);
         target.rgba.swap(framebuffer);
-        for (std::size_t i = 0; i < target.rgba.size(); i += 4) {
-            target.rgba[i] = 0x23;
-            target.rgba[i + 1] = 0x26;
-            target.rgba[i + 2] = 0x2d;
-            target.rgba[i + 3] = 255;
-        }
         // One renderer per asset set, so custom renderers keep their state (GIF clocks, bubbles...).
         static std::shared_ptr<assets> owner;
+        static std::shared_ptr<font_system> fontOwner;
         static std::optional<renderer> painter;
-        if (!painter || owner != resources) {
+        if (!painter || owner != resources || fontOwner != fonts) {
             painter.emplace(resources, fonts);
             owner = resources;
+            fontOwner = fonts;
         }
         auto& r = *painter;
         static const hud_state hud = [] {
@@ -540,6 +562,7 @@ EXPORT uint8_t* jsonui_preview_render(unsigned width, unsigned height, float sca
             return state;
         }();
         render_options options;
+        options.clear = 0xff2d2623u;
         options.hud = &hud;
         options.gui_scale = scale;
         options.time = time;

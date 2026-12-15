@@ -552,6 +552,7 @@ const frame& screen::layout(extent viewport) {
         p->output.viewport.height == viewport.height)
         return p->output;
     auto svc = p->svc;
+    svc.cacheHostReads = true; // The internal host snapshot is immutable during layout.
     svc.anim = &p->anim;
     if (!svc.fonts && !svc.textWidth)
         svc.fonts = p->fonts;

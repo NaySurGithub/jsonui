@@ -600,16 +600,19 @@ bool run(const Program& program, const ExprEnv& env, Value& out) {
 }
 
 std::shared_ptr<const Program> cached(std::string_view text) {
-    thread_local std::unordered_map<std::string, std::shared_ptr<const Program>> cache;
+    struct Hash {
+        using is_transparent = void;
+        size_t operator()(std::string_view key) const noexcept { return std::hash<std::string_view>{}(key); }
+    };
+    thread_local std::unordered_map<std::string, std::shared_ptr<const Program>, Hash, std::equal_to<>> cache;
     if (text.size() > 1024)
         return compile(text);
-    std::string key(text);
-    if (auto it = cache.find(key); it != cache.end())
+    if (auto it = cache.find(text); it != cache.end())
         return it->second;
     auto program = compile(text);
     if (cache.size() >= 4096)
         cache.clear();
-    cache.emplace(std::move(key), program);
+    cache.emplace(std::string(text), program);
     return program;
 }
 }

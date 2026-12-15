@@ -40,7 +40,7 @@ const LNode* Evaluator::FindControl(const std::string& name, bool siblingOnly, b
 
         if (const auto it = scope->names.find(name); it != scope->names.end())
             return it->second;
-        return nullptr;
+        return scope->owner && scope->owner->src && scope->owner->src->name == name ? scope->owner : nullptr;
     }
     if (ancestorOnly) {
         for (const NameScope* scope = activeScope; scope; scope = scope->parent)
@@ -56,6 +56,8 @@ const LNode* Evaluator::FindControl(const std::string& name, bool siblingOnly, b
             return it->second;
         if (const auto it = scope->names.find(name); it != scope->names.end())
             return it->second;
+        if (scope->owner && scope->owner->src && scope->owner->src->name == name)
+            return scope->owner;
     }
     return nullptr;
 }
@@ -74,7 +76,7 @@ void Evaluator::WrapFinal(LNode& n) {
         style.wrap_width = n.w > 0 ? n.w : 0;
         style.gui_scale = services.guiScale;
         style.editing = n.bag.Find("#edit_display_text") != nullptr;
-        n.lines = services.fonts->layout(n.text, style).lines;
+        n.lines = services.fonts->layout_metrics(n.text, style).lines;
         return;
     }
     const float wrap = std::max(n.w, n.textWidth) + 0.01f;
@@ -139,11 +141,11 @@ bool Evaluator::Lookup(const LNode& n, const std::string& name, const Vars* vars
             out = json::Value(n.enabled);
             return true;
         }
-        if (const auto* value = n.p.Find(name.substr(1)); value && !value->IsNull()) {
+        if (const auto* value = n.p.Find(std::string_view(name).substr(1)); value && !value->IsNull()) {
             out = *value;
             return true;
         }
-        if (const auto* value = n.src->props.Find(name.substr(1));
+        if (const auto* value = n.src->props.Find(std::string_view(name).substr(1));
             value && !value->IsNull() &&
             !(value->IsString() && !value->StringOrEmpty().empty() && value->StringOrEmpty()[0] == '#')) {
             out = *value;
@@ -152,7 +154,7 @@ bool Evaluator::Lookup(const LNode& n, const std::string& name, const Vars* vars
 
         if (n.index >= 0 && !n.collection.empty() && data.CollectionValue(n.collection, n.index, name, out))
             return true;
-        return data.Global(name, out);
+        return Global(name, out);
     }
     if (name[0] == '$' && vars) {
         auto it = vars->find(name);
@@ -238,8 +240,14 @@ void Evaluator::ApplyBindings(LNode& n, const std::vector<Collection>& collectio
                 if ((flag.IsBool() || flag.IsNumber()) && Truthy(flag))
                     continue;
             }
-            const std::string condition =
-                b.Find("binding_condition") ? b.Find("binding_condition")->StringOr("always") : "always";
+            const auto* conditionValue = b.Find("binding_condition");
+            const std::string_view condition = conditionValue && conditionValue->IsString()
+                ? std::string_view(conditionValue->StringOrEmpty()) : "always";
+            const auto* typeValue = b.Find("binding_type");
+            const std::string_view type = typeValue && typeValue->IsString()
+                ? std::string_view(typeValue->StringOrEmpty()) : "global";
+            if (type == "none")
+                continue;
             const bool gated = condition == "visible" || condition == "always_when_visible" ||
                                condition == "visibility_changed";
             if (gated)
@@ -260,13 +268,17 @@ void Evaluator::ApplyBindings(LNode& n, const std::vector<Collection>& collectio
                 }
             }
             AnimHost::BindingRec* rec = nullptr;
-            if (services.anim) {
+            // collection_details writes fresh membership properties and never consumes a binding record.
+            if (services.anim && type != "collection_details") {
                 auto& state = services.anim->bindingRecs;
-                const std::string key =
-                    n.instanceKey + "|binding:" + std::to_string(bi) + ":" +
-                    (bi < n.src->bindingSignatures.size() ? n.src->bindingSignatures[bi] : b.Dump());
-                if (state.size() < 131072 || state.contains(key)) {
-                    rec = &state[key];
+                std::string key;
+                const std::string temporary = bi < n.src->bindingSignatures.size() ? std::string() : b.Dump();
+                const auto& signature = bi < n.src->bindingSignatures.size() ? n.src->bindingSignatures[bi] : temporary;
+                key.reserve(n.instanceKey.size() + signature.size() + 32);
+                key.append(n.instanceKey).append("|binding:").append(std::to_string(bi)).append(":").append(signature);
+                const auto entry = state.size() < 131072 ? state.try_emplace(std::move(key)).first : state.find(key);
+                if (entry != state.end()) {
+                    rec = &entry->second;
                     rec->ownerKey = n.instanceKey;
                     if (rec->seen != services.anim->epoch) {
                         rec->previousVisible = rec->seen + 1 == services.anim->epoch && rec->visible;
@@ -304,11 +316,6 @@ void Evaluator::ApplyBindings(LNode& n, const std::vector<Collection>& collectio
                     blocked = !visible;
                 return blocked;
             };
-            const std::string type =
-                b.Find("binding_type") ? b.Find("binding_type")->StringOr("global") : "global";
-
-            if (type == "none")
-                continue;
             if (type == "collection_details") {
                 const auto* name = b.Find("binding_collection_name");
                 const std::string wanted = name ? ResolveValue(n, *name, vars).StringOr("") : "";
@@ -442,7 +449,7 @@ void Evaluator::ApplyBindings(LNode& n, const std::vector<Collection>& collectio
                     value.StringOrEmpty()[0] == '#') {
                     const std::string named = value.StringOrEmpty();
                     have = row >= 0 ? data.CollectionValue(rowCollection, row, named, value)
-                                    : data.Global(named, value);
+                                    : Global(named, value);
                 }
             } else if (type == "collection") {
                 const json::Value* c = b.Find("binding_collection_name");
@@ -453,7 +460,7 @@ void Evaluator::ApplyBindings(LNode& n, const std::vector<Collection>& collectio
                         break;
                     }
             } else {
-                have = data.Global(name, value);
+                have = Global(name, value);
             }
             if (have)
                 apply(target, std::move(value));
@@ -505,7 +512,7 @@ void Evaluator::ResolveProps(LNode& n, const Vars* vars, bool dynamicOnly) {
     for (const auto& [key, value] : n.bag.ObjectOrEmpty()) {
         if (key.size() < 2 || key[0] != '#' || value.IsNull())
             continue;
-        const std::string prop = key.substr(1);
+        const std::string_view prop = std::string_view(key).substr(1);
 
         if (prop == "text") {
             const auto* declared = n.src->props.Find("text");

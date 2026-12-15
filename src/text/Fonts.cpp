@@ -1,4 +1,5 @@
 #include <jsonui/detail/FileIo.hpp>
+#include <jsonui/detail/FontKind.hpp>
 #include <jsonui/text.hpp>
 #include <jsonui/value.hpp>
 
@@ -19,6 +20,7 @@
 #include <algorithm>
 #include <array>
 #include <bitset>
+#include <bit>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -203,8 +205,17 @@ struct face_glyph {
     float ink_scale = 1, scale = 1;
 };
 
-const std::array<std::string_view, 6> NativeFonts{"DefaultFont", "RuneFont",        "UIFont",
-                                                  "UnicodeFont", "SmoothFontLatin", "SmoothSmall"};
+const std::array<std::string_view, 9> NativeFonts{"DefaultFont", "RuneFont", "UIFont", "UnicodeFont",
+    "SmoothFontLatin", "SmoothSmall", "MinecraftTen", "MinecraftSeven", "MinecraftFive"};
+
+engine::FontKind theme_kind(std::string_view name) {
+    using engine::FontKind;
+    if (name == "MinecraftTen") return FontKind::Ten;
+    if (name == "MinecraftSeven") return FontKind::Seven;
+    if (name == "MinecraftFive") return FontKind::Five;
+    if (name.empty() || (name.front() != 'M' && name.front() != 'm')) return FontKind::Bitmap;
+    return engine::ParseFontKind(name);
+}
 
 bool native_font(std::string_view name) {
     return std::ranges::find(NativeFonts, name) != NativeFonts.end();
@@ -219,7 +230,12 @@ std::string_view slot_of(std::string_view name) {
         return "SmoothFontLatin";
     if (name == "rune")
         return "RuneFont";
-    return name;
+    switch (theme_kind(name)) {
+    case engine::FontKind::Ten: return "MinecraftTen";
+    case engine::FontKind::Seven: return "MinecraftSeven";
+    case engine::FontKind::Five: return "MinecraftFive";
+    default: return name;
+    }
 }
 
 std::optional<std::uint32_t> json_unsigned(const json::Value* v, std::uint32_t maximum) {
@@ -380,7 +396,28 @@ struct font_system::impl {
     mutable std::map<std::string, std::optional<smooth_page>, std::less<>> smooths;
     mutable std::map<std::string, std::optional<std::map<char32_t, char32_t>>, std::less<>> remaps;
     mutable std::map<std::string, std::shared_ptr<truetype>, std::less<>> fonts;
+    mutable std::map<engine::FontKind, truetype*> theme_fonts;
     mutable std::map<std::pair<const truetype*, char32_t>, std::optional<face_glyph>> ttf_glyphs;
+
+    struct MetricKey {
+        std::string text, font, backup;
+        // These are the only style fields consulted by the metrics path.
+        std::array<uint32_t, 4> dimensions;
+        uint8_t flags;
+        bool operator==(const MetricKey&) const = default;
+    };
+    struct MetricHash {
+        size_t operator()(const MetricKey& k) const noexcept {
+            size_t h = std::hash<std::string>{}(k.text);
+            const auto mix = [&](size_t x) { h ^= x + size_t{0x9e3779b9u} + (h << 6) + (h >> 2); };
+            mix(std::hash<std::string>{}(k.font));
+            mix(std::hash<std::string>{}(k.backup));
+            for (auto x : k.dimensions) mix(x);
+            mix(k.flags);
+            return h;
+        }
+    };
+    mutable std::unordered_map<MetricKey, text_layout, MetricHash> metric_cache;
 
     std::optional<fs::path> find(std::string_view relative) const {
         const auto try_path = [&](const std::string& rel) -> std::optional<fs::path> {
@@ -663,7 +700,7 @@ struct font_system::impl {
             if (!path || fs::file_size(*path, error) > (64u << 20))
                 continue;
             std::string bytes;
-            if (!file::Read(*path, bytes))
+            if (!file::Read(*path, bytes) || bytes.size() < 64)
                 continue;
             font = std::make_shared<truetype>();
             font->bytes.assign(bytes.begin(), bytes.end());
@@ -689,6 +726,48 @@ struct font_system::impl {
         auto* raw = font.get();
         fonts.emplace(std::string(name), std::move(font));
         return raw;
+    }
+
+    truetype* theme_font(engine::FontKind kind) const {
+        if (kind == engine::FontKind::Bitmap) return nullptr;
+        if (auto it = theme_fonts.find(kind); it != theme_fonts.end()) return it->second;
+        // Pack roots win over independently downloaded theme assets, even when the file
+        // uses the in-game lower-case name rather than the web theme filename.
+        const std::string lower = std::string(engine::FontFamily(kind)) + ".ttf";
+        const std::string official = engine::ThemeFontFile(kind);
+        truetype* result = nullptr;
+        const auto faceName = kind == engine::FontKind::Ten ? "MinecraftTen" :
+            kind == engine::FontKind::Seven ? "MinecraftSeven" : "MinecraftFive";
+        if (const auto it = faces.find(faceName); it != faces.end() &&
+            it->second.format == face_format::truetype && !it->second.file.empty()) {
+            auto* candidate = font_file(it->second.file);
+            if (candidate && candidate->valid) result = candidate;
+        }
+        for (const auto& root : roots) {
+            if (result) break;
+            for (const auto& name : {lower, official, std::string(kind == engine::FontKind::Five ? "MinecraftFive.ttf" : official),
+                                     std::string(kind == engine::FontKind::Five ? "minecraft-five-regular.ttf" : lower)}) {
+                for (const auto& prefix : {std::string("texts/") + locale + "/font/", std::string("font/")}) {
+                    std::error_code ec;
+                    const auto path = root / (prefix + name);
+                    if (fs::is_regular_file(path, ec)) {
+                        auto* candidate = font_file(fs::absolute(path, ec).string());
+                        if (candidate && candidate->valid) { result = candidate; break; }
+                    }
+                }
+                if (result) break;
+            }
+            if (result) break;
+        }
+        if (!result) {
+            if (auto path = fallback_file(official)) {
+                std::error_code ec;
+                auto* candidate = font_file(fs::absolute(*path, ec).string());
+                if (candidate && candidate->valid) result = candidate;
+            }
+        }
+        theme_fonts.emplace(kind, result);
+        return result;
     }
 
     std::optional<face_glyph> ttf_glyph(truetype& font, char32_t code) const {
@@ -822,6 +901,9 @@ struct font_system::impl {
         }
         if (auto a = aliases.find(name); a != aliases.end())
             return a->second.m;
+        if (const auto kind = theme_kind(name); kind != engine::FontKind::Bitmap &&
+            (!faces.contains(name) || faces.find(name)->second.format == face_format::truetype))
+            return theme_font(kind) ? metrics{1.f, 9.f} : metrics{};
         if (auto f = faces.find(name); f != faces.end() && f->second.format == face_format::truetype)
             return {4.f / 3.f, 7.5f};
         if (auto s = scales.find(name); s != scales.end())
@@ -868,6 +950,20 @@ struct font_system::impl {
         }
         auto it = name == "UIFont" ? faces.end() : faces.find(name);
         face_def builtin;
+        if (const auto kind = theme_kind(name); kind != engine::FontKind::Bitmap &&
+            (it == faces.end() || it->second.format == face_format::truetype)) {
+            if (auto* font = theme_font(kind)) {
+                if (auto g = ttf_glyph(*font, code)) {
+                    // Use the same 10/8 GUI-unit em sizes as the Perlin game renderer.
+                    const float factor = engine::FontEm(kind) * font->em_scale * 64.f /
+                        (font->pixel_scale * LayoutSize * (4.f / 3.f));
+                    g->advance *= factor;
+                    g->ink_scale *= factor;
+                    return g;
+                }
+            }
+            return named("DefaultFont", code, wide, depth + 1, budget);
+        }
         if (it == faces.end()) {
             if (name == "SmoothFontLatin" || name == "SmoothSmall") {
                 builtin.format = face_format::msdf;
@@ -995,6 +1091,8 @@ struct font_system::impl {
                                                       : std::string(key);
                                if (name.empty())
                                    return;
+                               if (theme_kind(name) != engine::FontKind::Bitmap)
+                                   name = std::string(slot_of(name));
                                const auto format = item.Find("font_format")
                                                        ? item.Find("font_format")->StringOr("bitmap")
                                                        : std::string("bitmap");
@@ -1024,6 +1122,8 @@ struct font_system::impl {
                                                : std::string(key);
                         if (name.empty())
                             return;
+                        if (theme_kind(name) != engine::FontKind::Bitmap)
+                            name = std::string(slot_of(name));
                         alias_def a;
                         if (item.IsObject())
                             if (const auto* s = item.Find("font_scale_factor_override"); s && s->IsNumber())
@@ -1048,15 +1148,18 @@ struct font_system::impl {
                             });
                         metrics m{0, 0};
                         for (auto& ref : a.refs) {
-                            if (!native_font(ref.name) && !aliases.contains(ref.name) &&
-                                !faces.contains(ref.name))
+                            if (const auto slot = slot_of(ref.name); slot != ref.name)
+                                ref.bound = std::string(slot);
+                            if (!native_font(ref.slot()) && !aliases.contains(ref.slot()) &&
+                                !faces.contains(ref.slot()))
                                 ref.bound = "DefaultFont";
                             const auto slot = ref.slot();
                             auto f = faces.find(slot);
                             const bool bitmap =
                                 f != faces.end()
                                     ? f->second.format == face_format::bitmap
-                                    : native_font(slot) && slot != "SmoothFontLatin" && slot != "SmoothSmall";
+                                    : native_font(slot) && slot != "SmoothFontLatin" && slot != "SmoothSmall" &&
+                                      theme_kind(slot) == engine::FontKind::Bitmap;
                             if (bitmap && !aliases.contains(slot) && ref.scale > 0 && !ref.ranges.empty()) {
                                 auto& s = scales[std::string(slot)];
                                 s.base = std::clamp(ref.scale, .01f, 256.f);
@@ -1201,6 +1304,9 @@ std::string font_system::description() const {
                                                     : "Built-in fallback bitmap font";
     if (!p->noto().empty() && !p->smooth("font/smooth/smooth_00"))
         out += " · Noto Sans smooth fallback";
+    for (auto kind : engine::kThemeFonts)
+        if (p->theme_font(kind))
+            out += std::string(" · ") + engine::ThemeFontFile(kind);
     if (!p->faces.empty() || !p->aliases.empty())
         out += " · " + std::to_string(p->faces.size()) + " faces, " + std::to_string(p->aliases.size()) +
                " aliases";
@@ -1211,10 +1317,33 @@ float font_system::measure(std::string_view text, const text_style& style) const
     auto s = style;
     s.wrap_width = 0;
     s.shadow = false;
-    return layout(text, s).width;
+    return layout_metrics(text, s).width;
 }
 
 text_layout font_system::layout(std::string_view text, const text_style& style) const {
+    return layout_impl(text, style, true);
+}
+
+text_layout font_system::layout_metrics(std::string_view text, const text_style& style) const {
+    // Bound memory and avoid caching rapidly changing edit-box input or long documents.
+    if (style.editing || text.size() > 256 || style.font.size() > 128 || style.backup_font.size() > 128)
+        return layout_impl(text, style, false);
+    impl::MetricKey key{std::string(text), style.font, style.backup_font,
+        {std::bit_cast<uint32_t>(style.size), std::bit_cast<uint32_t>(style.wrap_width),
+         std::bit_cast<uint32_t>(style.line_padding), std::bit_cast<uint32_t>(style.max_height)},
+        static_cast<uint8_t>((style.ignore_colors ? 1 : 0) | (style.show_symbol ? 2 : 0) |
+                             (style.hide_hyphen ? 4 : 0))};
+    auto& cache = p->metric_cache;
+    if (const auto it = cache.find(key); it != cache.end())
+        return it->second;
+    auto result = layout_impl(text, style, false);
+    if (cache.size() >= 512)
+        cache.erase(cache.begin());
+    cache.emplace(std::move(key), result);
+    return result;
+}
+
+text_layout font_system::layout_impl(std::string_view text, const text_style& style, bool geometry) const {
     text_layout out;
     if ((text.empty() && !style.editing) || !(style.size > 0) || !std::isfinite(style.size))
         return out;
@@ -1230,6 +1359,7 @@ text_layout font_system::layout(std::string_view text, const text_style& style) 
     };
 
     std::vector<source_code> codes;
+    codes.reserve(std::min<std::size_t>(text.size(), 4096));
     {
         std::string_view input = text;
         const auto bytes = text.size();
@@ -1416,6 +1546,8 @@ text_layout font_system::layout(std::string_view text, const text_style& style) 
     out.line_step = step;
     out.first_line = box;
     out.height = box + step * static_cast<float>(lines.size() - 1);
+    if (!geometry)
+        return out;
 
     const float gui = style.gui_scale > 0 && std::isfinite(style.gui_scale) ? style.gui_scale : 1.f;
     const unsigned tick = static_cast<unsigned>(std::max(0.0, style.time) * 100.0);

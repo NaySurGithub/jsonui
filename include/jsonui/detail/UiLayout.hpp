@@ -171,6 +171,9 @@ struct UiServices {
     // layout itself decided this pass (written back to the widget state).
     const std::unordered_map<std::string, float>* scrollRanges = nullptr;
     std::unordered_map<std::string, float>* scrollWrites = nullptr;
+    // Host data is a read-only snapshot for the duration of one evaluation.
+    // Opt in when callbacks are pure; never reuse these reads between frames.
+    bool cacheHostReads = false;
 };
 
 struct LNode {

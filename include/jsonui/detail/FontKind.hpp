@@ -38,10 +38,14 @@ inline constexpr float FontEm(FontKind kind) {
 }
 
 inline FontKind ParseFontKind(std::string_view type) {
-    std::string normalized;
-    for (unsigned char c : type)
-        if (c != '_' && c != ' ' && c != '-')
-            normalized += static_cast<char>(std::tolower(c));
+    char buffer[32];
+    std::size_t size = 0;
+    for (unsigned char c : type) {
+        if (c == '_' || c == ' ' || c == '-') continue;
+        if (size == sizeof(buffer)) return FontKind::Bitmap;
+        buffer[size++] = static_cast<char>(c >= 'A' && c <= 'Z' ? c + ('a' - 'A') : c);
+    }
+    const std::string_view normalized(buffer, size);
     if (normalized == "minecraftten")
         return FontKind::Ten;
     if (normalized == "minecraftseven")
