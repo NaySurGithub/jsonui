@@ -620,7 +620,20 @@ std::unique_ptr<LNode> Evaluator::Instantiate(const Node& node,
             return {};
         };
         int generated = 0;
-        bool expanded = false;
+        // A visibility-gated factory is deliberately unpopulated until its
+        // collection-length binding has fired. Falling back to host-supplied
+        // items here instantiates every inactive route in large server forms.
+        const bool waitingForVisibility = !n->bag.Find("#collection_length") &&
+            (!parentVisible || !n->visible) &&
+            std::ranges::any_of(node.bindings, [](const json::Value& binding) {
+                const auto* condition = binding.Find("binding_condition");
+                const auto* target = binding.Find("binding_name_override");
+                if (!target)
+                    target = binding.Find("binding_name");
+                return condition && condition->StringOrEmpty() == "visibility_changed" &&
+                       target && target->StringOrEmpty() == "#collection_length";
+            });
+        bool expanded = waitingForVisibility;
         if (const json::Value* count = n->bag.Find("#collection_length");
             count && count->IsNumber() && node.factoryControls.size() == 1) {
             const std::string c = n->Str("collection_name");

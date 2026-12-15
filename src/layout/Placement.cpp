@@ -385,6 +385,8 @@ void Evaluator::FitScrollbars(LNode& node) {
             const float offset = std::clamp(requested, 0.f, range);
             node.scrollOffset = offset;
             node.scrollRange = range;
+            viewport->scrollOffset = offset;
+            viewport->scrollRange = range;
             viewport->p.Set("clips_children", json::Value(true));
             for (auto* child : content)
                 Place(*child, child->ax, child->ay - offset);
@@ -396,8 +398,10 @@ void Evaluator::FitScrollbars(LNode& node) {
                     for (auto& child : parent.kids) {
                         if (child->type == "scroll_view")
                             continue;
-                        if ((!panel.empty() && child->id == panel) || child.get() == thumb)
+                        if ((!panel.empty() && child->id == panel) || child.get() == thumb || child.get() == track) {
                             child->paint = false;
+                            child->visible = false;
+                        }
                         else
                             self(self, *child);
                     }

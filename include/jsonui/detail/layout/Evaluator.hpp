@@ -56,6 +56,8 @@ class Evaluator {
     bool CollectionValue(const std::string& collection, int index, const std::string& binding,
                          json::Value& out) const;
     std::vector<FactoryItem> Factory(const std::string& name) const;
+    bool SameFactory(const std::string& name, const std::vector<FactoryItem>& previous) const;
+    mutable std::unordered_map<std::string, std::vector<FactoryItem>> factories;
 
     std::unordered_map<std::string, std::pair<int, int>> imageSizes;
     std::unordered_map<std::string, int> radioIndices;

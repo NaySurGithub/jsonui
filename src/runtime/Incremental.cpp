@@ -65,10 +65,32 @@ bool Evaluator::CollectionValue(const std::string& collection, int index, const 
 }
 
 std::vector<FactoryItem> Evaluator::Factory(const std::string& name) const {
-    auto items = data.Factory(name);
+    std::vector<FactoryItem> items;
+    if (services.cacheHostReads) {
+        if (const auto it = factories.find(name); it != factories.end())
+            items = it->second;
+        else {
+            items = data.Factory(name);
+            if (factories.size() < 64)
+                factories.emplace(name, items);
+        }
+    } else
+        items = data.Factory(name);
     if (memoize)
         Record({.kind = EvalRead::Kind::Factory, .a = name, .items = items});
     return items;
+}
+
+bool Evaluator::SameFactory(const std::string& name, const std::vector<FactoryItem>& previous) const {
+    if (!services.cacheHostReads)
+        return SameItems(data.Factory(name), previous);
+    if (const auto it = factories.find(name); it != factories.end())
+        return SameItems(it->second, previous);
+    auto items = data.Factory(name);
+    const bool same = SameItems(items, previous);
+    if (factories.size() < 64)
+        factories.emplace(name, std::move(items));
+    return same;
 }
 
 bool Evaluator::Requery(const EvalRead& read) const {
@@ -89,7 +111,7 @@ bool Evaluator::Requery(const EvalRead& read) const {
     case Kind::CollectionIdentity:
         return data.CollectionIdentity(read.a, read.index) == read.b;
     case Kind::Factory:
-        return SameItems(data.Factory(read.a), read.items);
+        return SameFactory(read.a, read.items);
     case Kind::State:
         return SameVars(services.controlProperties ? services.controlProperties(read.a) : nullptr, read.vars);
     case Kind::Override:

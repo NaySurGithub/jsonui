@@ -359,7 +359,7 @@ void Evaluator::ApplyBindings(LNode& n, const std::vector<Collection>& collectio
                         blocked = visible == rec->previousVisible;
                     if (blocked && rec->hasValue)
                         n.bag.Set(target, rec->value);
-                } else if (condition == "visible")
+                } else if (condition == "visible" || condition == "visibility_changed")
                     blocked = !visible;
                 return blocked;
             };
