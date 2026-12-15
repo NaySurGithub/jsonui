@@ -24,6 +24,10 @@ double Ease(std::string name, double t) {
     t = std::clamp(t, 0.0, 1.0);
     if (name.empty() || name == "linear")
         return t;
+    constexpr double kSpringPi = 3.14159265358979323846;
+    if (name == "spring") // iTween-style spring (the EasingType::Spring curve)
+        return (std::sin(t * kSpringPi * (0.2 + 2.5 * t * t * t)) * std::pow(1 - t, 2.2) + t) *
+               (1 + 1.2 * (1 - t));
     const bool in = !name.starts_with("in_out_") && name.starts_with("in_");
     const bool out = name.starts_with("out_");
     const bool inOut = name.starts_with("in_out_");
@@ -418,7 +422,7 @@ void Evaluator::RunAnimation(const std::string& ref, const std::string& ns, cons
                                                  Ease(str(def, "easing"), d > 0 ? elapsed / d : 1));
             if (type == "alpha" && value.IsNumber() && def.Find("scale_from_starting_alpha") &&
                 Truthy(*def.Find("scale_from_starting_alpha")))
-                value.As<double>() *= n ? n->Num("alpha", 1) : 1;
+                value = json::Value(value.NumberOr() * (n ? n->Num("alpha", 1) : 1));
             rec.written[type] = std::move(value);
         }
         if (!complete) {

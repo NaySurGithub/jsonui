@@ -6,28 +6,20 @@ export function parseJsonc(source) {
         token => token.startsWith(',') ? token.slice(1) : token));
 }
 
-// These are preview-only environment variables, not live game/controller bindings.
-export const desktopDefaults = Object.freeze({
-    $desktop_screen: true, $pocket_screen: false, $touch: false, $mouse: true,
-    $controller: false, $is_desktop: true, $win10_edition: true, $microsoft_os: true,
-    $ms_platform: true, $ignore_edu_pause: true, $is_edu: false,
-    $screen_transitions_enabled: false, $is_mobile_vr: false,
-    $left_horizontal_safezone_size: 0, $right_horizontal_safezone_size: 0,
-    $top_vertical_safezone_size: 0, $bottom_vertical_safezone_size: 0
-});
+// Native $variables ($desktop_screen, $touch, safe-zone sizes, ...) come from the engine's
+// platform profile; host data only carries #bindings, screen $variables and collections.
+const platforms = Object.freeze({ desktop: 'windows_desktop', pocket: 'pocket_phone', tablet: 'pocket_tablet',
+    gamepad: 'windows_gamepad', console: 'xbox', education: 'education', none: 'windows_desktop' });
 
-export const pocketDefaults = Object.freeze({
-    ...desktopDefaults, $desktop_screen: false, $pocket_screen: true, $touch: true,
-    $mouse: false, $is_desktop: false, $win10_edition: false, $microsoft_os: false,
-    $ms_platform: false, $is_android: true, $is_ios: false
-});
+export function platformForProfile(profile) {
+    return platforms[profile] || platforms.desktop;
+}
 
-export function hostPayload(source, profile) {
+export function hostPayload(source) {
     const data = parseJsonc(source);
     if (!data || typeof data !== 'object' || Array.isArray(data))
         throw Error('Host data must be a JSON object');
-    return JSON.stringify(profile === "pocket" ? { ...pocketDefaults, ...data } :
-        profile === "desktop" || profile === true ? { ...desktopDefaults, ...data } : data);
+    return JSON.stringify(data);
 }
 
 export function documentDefinitions(source, scope = 'preview') {

@@ -42,7 +42,8 @@ std::optional<fs::path> safe_file(const fs::path& root, const fs::path& relative
             error.clear();
             std::optional<fs::path> match;
             const auto folded = fold_ascii(piece.string());
-            for (fs::directory_iterator it(candidate, fs::directory_options::skip_permission_denied, error), end;
+            for (fs::directory_iterator it(candidate, fs::directory_options::skip_permission_denied, error),
+                 end;
                  !error && it != end; it.increment(error)) {
                 if (fold_ascii(it->path().filename().string()) != folded)
                     continue;
@@ -191,7 +192,24 @@ std::string assets::localize(std::string_view key) const {
     return std::string(key);
 }
 
+std::shared_ptr<const image> assets::pixels(std::string_view reference) const {
+    const auto texture = this->texture(reference);
+    if (!texture)
+        return nullptr;
+    const auto key = texture->path.string();
+    if (auto it = pixels_.find(key); it != pixels_.end())
+        return it->second;
+    std::shared_ptr<const image> decoded;
+    if (auto img = load_image(texture->path))
+        decoded = std::make_shared<const image>(std::move(*img));
+    if (pixels_.size() >= 2048)
+        pixels_.clear();
+    pixels_.emplace(key, decoded);
+    return decoded;
+}
+
 void assets::invalidate() {
     textures_.clear();
+    pixels_.clear();
 }
 }

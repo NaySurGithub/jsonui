@@ -24,6 +24,15 @@ class widget_state {
     std::unordered_map<std::string, float> scroll_offsets;
     std::unordered_map<std::string, int> radio_selection;
 
+    struct edit_session {
+        std::string text;
+        std::size_t caret = 0, anchor = 0;
+        std::optional<std::size_t> column;
+        bool selected = false;
+    };
+
+    std::unordered_map<std::string, edit_session> edits;
+
     std::vector<binding_write> apply(const frame& scene, const input_event& event);
     void prune(const std::unordered_set<std::string>& previous, const std::unordered_set<std::string>& live);
     void set(std::string_view path, std::string_view key, value data);
@@ -34,6 +43,8 @@ class widget_state {
     std::unordered_map<std::string, binding_write> local_writes;
     const value* get(const control& node, std::string_view key) const;
     std::optional<binding_write> write(const control& node, std::string_view key, value data);
+    edit_session& session(const control& node);
+    void project(const control& node, edit_session& state);
 };
 
 }

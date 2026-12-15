@@ -2,9 +2,11 @@
 #include "jsonui/detail/JsonText.hpp"
 
 #include <cctype>
+#include <charconv>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <system_error>
 
 namespace jsonui::json {
 const Value* Value::Find(std::string_view key) const {
@@ -56,6 +58,11 @@ void Value::Push(Value value) {
 }
 
 bool Value::operator==(const Value& other) const {
+    if (IsNumber() && other.IsNumber()) {
+        if (IsInteger() && other.IsInteger())
+            return IntegerOr() == other.IntegerOr();
+        return IsInteger() == other.IsInteger() && NumberOr() == other.NumberOr();
+    }
     return storage_ == other.storage_;
 }
 
@@ -85,7 +92,6 @@ bool Value::Equivalent(const Value& other) const {
 }
 
 namespace {
-#ifdef JSONUI_REFERENCE_PARSER
 void AppendUtf8(std::string& out, char32_t cp) {
     if (cp < 0x80)
         out += static_cast<char>(cp);
@@ -311,6 +317,16 @@ struct Parser {
         if (pos == start)
             return Fail("unexpected character");
         const std::string number(text.substr(start, pos - start));
+        const bool real = number.find_first_of(".eE") != std::string::npos;
+        if (!real) {
+            const char* first = number.c_str() + (number[0] == '+' ? 1 : 0);
+            std::int64_t integer = 0;
+            const auto parsed = std::from_chars(first, number.c_str() + number.size(), integer);
+            if (parsed.ec == std::errc{} && parsed.ptr == number.c_str() + number.size()) {
+                out = Value::Integer(integer);
+                return true;
+            }
+        }
         char* end = nullptr;
         const double v = std::strtod(number.c_str(), &end);
         if (end != number.c_str() + number.size() || !std::isfinite(v))
@@ -320,7 +336,6 @@ struct Parser {
     }
 };
 
-#endif
 void DumpString(std::string& out, const std::string& s) {
     out += '"';
     AppendEscaped(out, s);
@@ -343,12 +358,17 @@ void DumpValue(std::string& out, const Value& j, int indent, int level) {
         break;
     case Value::Type::Number: {
         char buffer[64];
+        if (j.IsInteger()) {
+            std::snprintf(buffer, sizeof(buffer), "%lld", static_cast<long long>(j.IntegerOr()));
+            out += buffer;
+            break;
+        }
         if (!std::isfinite(j.NumberOr())) {
             out += "null";
             break;
         }
         if (j.NumberOr() == std::floor(j.NumberOr()) && std::fabs(j.NumberOr()) < 1e15)
-            std::snprintf(buffer, sizeof(buffer), "%lld", static_cast<long long>(j.NumberOr()));
+            std::snprintf(buffer, sizeof(buffer), "%.1f", j.NumberOr());
         else
             std::snprintf(buffer, sizeof(buffer), "%.17g", j.NumberOr());
         out += buffer;
@@ -387,7 +407,6 @@ void DumpValue(std::string& out, const Value& j, int indent, int level) {
 }
 }
 
-#ifdef JSONUI_REFERENCE_PARSER
 bool Value::Parse(std::string_view text, Value& out, std::string& error) {
     if (text.size() >= 3 && static_cast<unsigned char>(text[0]) == 0xEF &&
         static_cast<unsigned char>(text[1]) == 0xBB && static_cast<unsigned char>(text[2]) == 0xBF)
@@ -408,7 +427,31 @@ bool Value::Parse(std::string_view text, Value& out, std::string& error) {
     return true;
 }
 
-#endif
+std::string Value::Text() const {
+    switch (GetType()) {
+    case Type::Null:
+        return {};
+    case Type::Bool:
+        return BoolOr() ? "true" : "false";
+    case Type::String:
+        return StringOrEmpty();
+    case Type::Number: {
+        char buffer[64];
+        if (IsInteger())
+            std::snprintf(buffer, sizeof(buffer), "%lld", static_cast<long long>(IntegerOr()));
+        else if (!std::isfinite(NumberOr()))
+            return {};
+        else if (NumberOr() == std::floor(NumberOr()) && std::fabs(NumberOr()) < 1e15)
+            std::snprintf(buffer, sizeof(buffer), "%lld", static_cast<long long>(NumberOr()));
+        else
+            std::snprintf(buffer, sizeof(buffer), "%g", NumberOr());
+        return buffer;
+    }
+    default:
+        return Dump();
+    }
+}
+
 std::string Value::Dump(int indent) const {
     std::string out;
     DumpValue(out, *this, indent, 0);

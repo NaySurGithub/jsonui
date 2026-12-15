@@ -22,16 +22,10 @@ jobs:
         with:
           version: '4.0.23'
           actions-cache-folder: emsdk-cache
-      - uses: actions/checkout@v4
-        with:
-          repository: theperlinproject/conduit
-          ref: ${{ vars.JSONUI_CONDUIT_REF || 'main' }}
-          path: dependencies/conduit
-      - name: Build preview with Glaze and Conduit
+      - name: Build preview (engine, CPU rasterizer, fallback fonts)
         run: |
           emcmake cmake -S . -B build-web -G Ninja -DCMAKE_BUILD_TYPE=Release \
-            -DJSONUI_BUILD_WEB_PREVIEW=ON -DJSONUI_BUILD_TESTS=OFF -DJSONUI_BUILD_TOOLS=OFF \
-            -DJSONUI_CONDUIT_SOURCE_DIR="$GITHUB_WORKSPACE/dependencies/conduit"
+            -DJSONUI_BUILD_WEB_PREVIEW=ON -DJSONUI_BUILD_TOOLS=OFF
           cmake --build build-web --parallel 2
       - uses: actions/setup-node@v4
         with:
@@ -59,13 +53,13 @@ jobs:
           node --input-type=module --check < build-web/site/monaco-editor.js
           node --test tools/preview/tests/*.test.mjs
           cp LICENSE build-web/site/LICENSE-jsonui.txt
-          cp dependencies/conduit/LICENSE build-web/site/LICENSE-conduit.txt
-          if [ -f build-web/_deps/glaze-src/LICENSE ]; then cp build-web/_deps/glaze-src/LICENSE build-web/site/LICENSE-glaze.txt; fi
-          printf '{"jsonui":"%s","conduit":"%s"}\n' "$GITHUB_SHA" "$(git -C dependencies/conduit rev-parse HEAD)" > build-web/site/version.json
+          cp build-web/fonts/LICENSE-*.txt build-web/site/
+          printf '{"jsonui":"%s"}\n' "$GITHUB_SHA" > build-web/site/version.json
       - name: Smoke-test the assembled preview in Chromium
         run: |
           node tools/preview/node_modules/playwright/cli.js install --with-deps chromium
           node tools/preview/tests/browser-smoke.mjs build-web/site
+          node tools/preview/tests/browser-interaction.mjs build-web/site
       - uses: actions/upload-artifact@v4
         with:
           name: jsonui-web

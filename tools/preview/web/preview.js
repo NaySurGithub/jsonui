@@ -1,12 +1,11 @@
 import { zipReader } from './zip.js';
 import { createEditor } from './editor.js';
-import { MinecraftFonts, fontKind } from './fonts.js';
+import { bedrockSheetIndex } from './fonts.js';
 import { createMonacoEditor } from './monaco-editor.js';
 import { packEntries, validRelative, previewRaster, caseIndex, casePath } from './pack-import.js';
-import { hostPayload } from './preview-data.js';
+import { hostPayload, platformForProfile } from './preview-data.js';
 import { createWasmBridge } from './wasm-bridge.js';
 const $ = id => document.getElementById(id);
-const canvas = $('canvas');
 const surface = $('surface');
 const stage = $('stage');
 const touchDevice = matchMedia('(pointer: coarse)').matches;
@@ -49,12 +48,9 @@ const fail = () => {
 const bitmapCache = new Map();
 const pending = new Map();
 const downloads = new Map();
-const fontFaces = new Map();
-const fontPages = new Map();
-const minecraftFonts = new MinecraftFonts(requestFontPage);
 let fontFallbackTask;
-let fontRefreshQueue = Promise.resolve();
-let fontGeneration = 0;
+let fontDescription = 'Built-in fallback bitmap font';
+let currentPlatform = '';
 let manifest, assetPaths = new Set(), assetCase = new Map(), roots = [], definitionRoots = [], definitions = [];
 let playing = true, dirty = true, selected = '', busy = false;
 let indexTask, fontTask, vanillaTask;
@@ -64,10 +60,10 @@ const localTextures = new Set();
 let lastDpr = window.devicePixelRatio || 1;
 let lastTime = 0, frame = null, serial = 0;
 let documentName = 'New document', sourceDirty = false, compileTimer = 0, compileError = '', runtimeError = '';
-let packDiagnostics = [], rendererFailures = 0, conduitAvailable = !lowMemoryDevice;
+let packDiagnostics = [];
 let manuallySelected = '';
 let currentNamespace = '';
-let pendingPixels = null;
+let editingNow = false, lastBlink = 0;
 const remoteFailures = new Set();
 const packNames = new Map([['/demo', 'Example'], ['/vanilla', 'Vanilla'], ['/custom', 'Custom textures']]);
 const assetStatus = message => $('asset-state').textContent = message;
@@ -82,14 +78,8 @@ let sourceEditor = createEditor({
         scheduleCompile();
     }
 });
-function copyUiPixels(destination) {
-    if (!pendingPixels || destination.byteLength !== pendingPixels.byteLength)
-        return false;
-    destination.set(pendingPixels);
-    return true;
-}
 const events = [];
-const phaseNames = ['press', 'release', 'activate', 'cancel', 'focus', 'blur', 'text', 'scroll', 'change', 'hover enter', 'hover leave'];
+const phaseNames = ['press', 'release', 'activate', 'cancel', 'focus', 'blur', 'text', 'scroll', 'change', 'hover enter', 'hover leave', 'select', 'deselect'];
 function write(path, bytes) {
     if (!path.startsWith('/') || path.split('/').some(p => p === '..') || /[\\\0]/.test(path))
         throw Error('Unsafe pack path');
@@ -182,27 +172,26 @@ async function prepareAssets() {
         fontTask = (async () => {
             await ensureAssetIndex();
             const wanted = [...assetPaths].filter(path =>
-                /^(?:texts\/(?:en_US|en_GB)\/font|font|fonts|textures\/font)\/[^/]+\.(?:ttf|otf|woff2)$/i.test(path) ||
-                /^(?:texts\/(?:en_US|en_GB)\/font|font|fonts|textures\/font)\/(?:default8|glyph_00|ascii|ascii_sga)\.png$/i.test(path) ||
+                /^(?:texts\/(?:en_US|en_GB)\/)?font\/.+\.(?:ttf|otf|png|json|fontdata|dat)$/i.test(path) ||
                 path === 'texts/en_US.lang' || path === 'texts/en_GB.lang');
             const failed = await fetchVanillaFiles(wanted, (done, total) =>
                 assetStatus(`Loading fonts and text: ${done}/${total}`));
             call('refresh_language', null);
-            await loadFonts();
-            if (!minecraftFonts.ready && !lowMemoryDevice) {
-                assetStatus('Bedrock font unavailable · fetching Java bitmap fallback...');
+            loadFonts();
+            if (fontDescription.startsWith('Built-in') && !lowMemoryDevice) {
+                assetStatus('Bedrock font pages unavailable · fetching Java bitmap glyphs...');
                 await downloadFonts().catch(error => {
                     packDiagnostics.push(`Minecraft font download failed: ${error.message}`);
                     updateDiagnostics();
                 });
             }
-            assetStatus(`${minecraftFonts.description} · textures loaded as needed`);
-            if (failed || !minecraftFonts.ready)
+            assetStatus(`${fontDescription} · textures loaded as needed`);
+            if (failed)
                 fontTask = undefined;
         })().catch(async error => {
-            if (!minecraftFonts.ready && !lowMemoryDevice)
+            if (fontDescription.startsWith('Built-in') && !lowMemoryDevice)
                 await downloadFonts().catch(fontError => console.warn(fontError));
-            assetStatus(`${minecraftFonts.description} · asset index unavailable`);
+            assetStatus(`${fontDescription} · asset index unavailable`);
             console.warn(error);
             fontTask = undefined;
         });
@@ -324,7 +313,7 @@ async function addPack(entries, name) {
     packNames.set(pack, name);
     try {
         load();
-        await loadFonts();
+        loadFonts();
         for (const texture of textures)
             localTextures.add(texture);
         remoteFailures.clear();
@@ -406,8 +395,9 @@ function compileDocument(preferred = '') {
     }
     let raw;
     try {
+        syncPlatform();
         raw = call('compile', 'string', ['string', 'string', 'string', 'string'],
-            [sourceEditor.value, preferred || manuallySelected, hostPayload($('bindings').value, $('host-profile').value), $('fragment-scope').value.trim()]);
+            [sourceEditor.value, preferred || manuallySelected, hostPayload($('bindings').value), $('fragment-scope').value.trim()]);
     } catch (error) {
         compileError = error.message;
         setCompileState(compileError, 'error');
@@ -462,7 +452,19 @@ function setDocument(text, name, preferred = '') {
     compileDocument(preferred);
 }
 
+// The native $variable profile ($desktop_screen, $touch, safe zones...) belongs to the engine.
+function syncPlatform() {
+    const next = platformForProfile($('host-profile').value);
+    if (next === currentPlatform)
+        return false;
+    if (!call('platform', 'number', ['string'], [next]))
+        throw Error(`Unknown platform ${next}`);
+    currentPlatform = next;
+    return true;
+}
+
 function load() {
+    syncPlatform();
     const result = call('load', 'string', ['string'], [JSON.stringify({ ui: definitionRoots, assets: roots })]);
     if (!result)
         fail();
@@ -548,7 +550,9 @@ function apply() {
     if (!selected || $('compile-state').dataset.state === 'error' || $('compile-state').dataset.state === 'pending')
         return compileDocument();
     let payload;
-    try { payload = hostPayload($('bindings').value, $('host-profile').value); }
+    if (syncPlatform())
+        return compileDocument();
+    try { payload = hostPayload($('bindings').value); }
     catch (error) {
         compileError = error.message;
         setCompileState(compileError, 'error');
@@ -665,82 +669,23 @@ function fontAsset(names) {
     return null;
 }
 
-async function requestFontPage(page) {
-    if (page > 255) return;
-    if (fontPages.has(page)) return fontPages.get(page);
-    const generation = fontGeneration;
-    const task = (async () => {
-        const suffix = page.toString(16).padStart(2, '0');
-        const paths = ['texts/en_US/font', 'font', 'fonts', 'textures/font'].flatMap(folder =>
-            [`${folder}/glyph_${suffix.toUpperCase()}.png`, `${folder}/glyph_${suffix}.png`]);
-        let path = fontAsset(paths);
-        if (!path && manifest) {
-            const remote = paths.map(name => casePath(assetPaths, assetCase, name)).find(Boolean);
-            if (remote && await vanillaFile(remote))
-                path = fontAsset(paths);
-        }
-        const bitmap = path ? await image(path) : null;
-        if (generation !== fontGeneration)
-            return;
-        minecraftFonts.page(page, bitmap);
-        if (path)
-            invalidate();
-    })().catch(error => console.warn('Font page', page, error));
-    fontPages.set(page, task);
-    return task;
-}
-
+// Fonts are rendered by the engine from the asset roots (font/default8.png, glyph_XX.png,
+// ascii_sga.png, font_metadata.json, emoticons.json, smooth/*, TrueType files).
 function loadFonts() {
-    fontRefreshQueue = fontRefreshQueue.catch(() => {}).then(refreshFonts);
-    return fontRefreshQueue;
+    if (engineStopped) return fontDescription;
+    fontDescription = call('reload_fonts', 'string') || fontDescription;
+    dirty = true;
+    return fontDescription;
 }
 
-async function refreshFonts() {
-    const files = [
-        [0, 'Mojangles', /^(mojangles|minecraft|default)[-_ ]?(regular)?\.(ttf|otf|woff2)$/i],
-        [1, 'MinecraftTen', /^minecraft[-_ ]?ten[^/]*\.(ttf|otf|woff2)$/i],
-        [2, 'MinecraftSeven', /^minecraft[-_ ]?seven[^/]*\.(ttf|otf|woff2)$/i],
-        [3, 'MinecraftFive', /^minecraft[-_ ]?five[^/]*\.(ttf|otf|woff2)$/i]
-    ];
-    for (const [kind, family, pattern] of files) {
-        let path;
-        for (const root of roots) {
-            for (const folder of ['texts/en_US/font', 'font', 'fonts', 'textures/font']) {
-                const dir = `${root}/${folder}`;
-                if (!fs.analyzePath(dir).exists)
-                    continue;
-                const name = fs.readdir(dir).filter(name => pattern.test(name)).sort()[0];
-                if (name) {
-                    path = `${dir}/${name}`;
-                    break;
-                }
-            }
-            if (path)
-                break;
-        }
-        if (!path || fontFaces.get(kind)?.path === path)
-            continue;
-        try {
-            const font = new FontFace(family, fs.readFile(path));
-            await font.load();
-            if (fontFaces.has(kind))
-                document.fonts.delete(fontFaces.get(kind).font);
-            document.fonts.add(font);
-            fontFaces.set(kind, { path, font });
-            minecraftFonts.faces.set(kind, family);
-        } catch (error) {
-            console.warn(error);
-        }
-    }
-    const path = fontAsset(['texts/en_US/font/default8.png', 'font/default8.png', 'fonts/default8.png', 'textures/font/default8.png']);
-    minecraftFonts.bedrock(path ? await image(path) : null);
-    ++fontGeneration;
-    fontPages.clear();
-    minecraftFonts.pages.clear();
-    if (!minecraftFonts.base.size) await requestFontPage(0);
-    invalidate();
+async function pngBytes(canvasElement) {
+    const blob = await new Promise(resolve => canvasElement.toBlob(resolve, 'image/png'));
+    if (!blob) throw Error('PNG encoding failed');
+    return new Uint8Array(await blob.arrayBuffer());
 }
 
+// Java Edition bitmap glyphs re-packed into Bedrock's default8 and glyph_00 sheets for the
+// engine when no Bedrock font pages are available (only 8-texel cells are used).
 async function downloadFonts() {
     if (fontFallbackTask)
         return fontFallbackTask;
@@ -761,20 +706,51 @@ async function downloadFonts() {
         if (!zip.names.includes(providerPath))
             throw Error('Minecraft bitmap font definitions unavailable');
         const providers = JSON.parse(new TextDecoder().decode(await zip.read(providerPath))).providers;
+        const sheet = Object.assign(document.createElement('canvas'), { width: 128, height: 128 });
+        const page0 = Object.assign(document.createElement('canvas'), { width: 128, height: 128 });
+        const sheetContext = sheet.getContext('2d'), pageContext = page0.getContext('2d');
+        const cells = bedrockSheetIndex();
+        const placed = new Set(), placedPage = new Set();
+        let glyphs = 0;
         for (const provider of providers) {
-            if (provider.type !== 'bitmap' || !Array.isArray(provider.chars) ||
+            if (provider.type !== 'bitmap' || !Array.isArray(provider.chars) || (provider.height || 8) !== 8 ||
                 !/^minecraft:font\/[^/]+\.png$/.test(provider.file))
                 continue;
             const name = `assets/minecraft/textures/${provider.file.slice('minecraft:'.length)}`;
             if (!zip.names.includes(name))
                 continue;
             const bitmap = await createImageBitmap(new Blob([await zip.read(name)], { type: 'image/png' }));
-            minecraftFonts.provider(bitmap, provider);
+            const rows = provider.chars.map(row => Array.from(row));
+            const columns = rows[0]?.length || 0;
+            if (!columns || bitmap.width / columns !== 8 || bitmap.height / rows.length !== 8)
+                continue;
+            for (let r = 0; r < rows.length; ++r)
+                for (let c = 0; c < columns; ++c) {
+                    const char = rows[r][c];
+                    if (char === '\0' || char === ' ') continue;
+                    const cell = cells.get(char);
+                    if (cell !== undefined && !placed.has(cell)) {
+                        sheetContext.drawImage(bitmap, c * 8, r * 8, 8, 8, (cell % 16) * 8, Math.floor(cell / 16) * 8, 8, 8);
+                        placed.add(cell);
+                        ++glyphs;
+                    }
+                    const code = char.codePointAt(0);
+                    if (code < 256 && !placedPage.has(code)) {
+                        pageContext.drawImage(bitmap, c * 8, r * 8, 8, 8, (code % 16) * 8, Math.floor(code / 16) * 8, 8, 8);
+                        placedPage.add(code);
+                    }
+                }
         }
-        if (!minecraftFonts.ready)
+        if (!glyphs)
             throw Error('No usable Minecraft font glyphs were found');
+        write('/javafont/font/default8.png', await pngBytes(sheet));
+        write('/javafont/font/glyph_00.png', await pngBytes(page0));
+        if (!roots.includes('/javafont'))
+            roots.push('/javafont');
+        load();
+        loadFonts();
         invalidate();
-        assetStatus(`${minecraftFonts.description} · textures loaded as needed`);
+        assetStatus(`Java Edition glyphs in Bedrock sheets · ${fontDescription}`);
     })().catch(error => {
         fontFallbackTask = undefined;
         throw error;
@@ -782,54 +758,13 @@ async function downloadFonts() {
     return fontFallbackTask;
 }
 
-const measureUiText = (text, scale, font) => minecraftFonts.layout(ctx, text, scale, font, '#ffffff').width;
-const uiLineHeight = (scale, font) => (font === 1 ? 11 : 10) * scale;
-
-function rgb(color) {
-    const c = Array.isArray(color) ? color : [1, 1, 1, 1];
-    return c.slice(0, 3).map(x => Math.round(Math.max(0, Math.min(1, x)) * 255));
-}
-
-function text(node) {
-    const p = node.properties;
-    const [x, y, w, h] = node.bounds;
-    const font = fontKind(p.font_type);
-    const factor = Number(p.font_scale_factor ?? 1);
-    const scale = (Number.isFinite(factor) ? Math.max(0, Math.min(factor, 64)) : 1) * ({ small: .5, large: 2, extra_large: 4 }[p.font_size] || 1);
-    if (scale <= 0) return;
-    const lh = uiLineHeight(scale, font);
-    const padding = (Number.isFinite(Number(p.line_padding)) ? Number(p.line_padding) : 0) * scale;
-    const color = '#' + rgb(p.color).map(c => c.toString(16).padStart(2, '0')).join('');
-    const lines = node.lines?.length ? node.lines : String(node.text || '').split('\n');
-    const state = { color, bold: false, italic: false, obfuscated: false };
-    const options = { ignoreColors: !!p.ignore_color_codes, showSymbol: !!p.show_formatting_symbol };
-    let top = y;
-    const blockHeight = 8 * scale + padding + (lh + padding) * Math.max(0, lines.length - 1);
-    if (p.text_vertical_alignment === 'center')
-        top += (h - blockHeight) / 2;
-    else if (p.text_vertical_alignment === 'bottom')
-        top += h - blockHeight;
-    for (const line of lines) {
-        const layout = minecraftFonts.layout(ctx, line, scale, font, color, state, options);
-        let left = x;
-        if (p.text_alignment === 'center')
-            left += (w - layout.width) / 2;
-        else if (p.text_alignment === 'right')
-            left += w - layout.width;
-        minecraftFonts.draw(ctx, layout, left, top, scale, font, p.shadow);
-        top += lh + padding;
-    }
-}
-const tintSurface = document.createElement('canvas');
-const tintCtx = tintSurface.getContext('2d');
-
 function fitCanvas() {
     // A resize triggers a new raster pass at the physical display size, never a second resample.
     dirty = true;
 }
 
 function sizeCanvas(raster) {
-    for (const target of [surface, canvas]) {
+    for (const target of [surface]) {
         target.style.width = `${raster.cssWidth}px`;
         target.style.height = `${raster.cssHeight}px`;
     }
@@ -839,37 +774,6 @@ function setRenderer(name, detail) {
     stage.dataset.renderer = name;
     $('renderer').textContent = detail;
     $('renderer').title = detail;
-}
-
-function present(width, height) {
-    if (!conduitAvailable) {
-        setRenderer('software', lowMemoryDevice ? 'Canvas · mobile rendering' : 'Canvas fallback · jsonui layout');
-        return;
-    }
-    try {
-        pendingPixels = ctx.getImageData(0, 0, width, height).data;
-        if (canvas.width !== width || canvas.height !== height) {
-            canvas.width = width;
-            canvas.height = height;
-        }
-        if (!call('present', 'number', ['number', 'number'], [width, height])) {
-            if (++rendererFailures >= 3)
-                conduitAvailable = false;
-            else
-                dirty = true;
-            setRenderer('software', 'Canvas fallback · Conduit unavailable');
-            return;
-        }
-        rendererFailures = 0;
-        setRenderer('conduit', 'Conduit / WebGL 2 · browser rasterization');
-    } catch (error) {
-        conduitAvailable = false;
-        setRenderer('software', 'Canvas fallback · Conduit unavailable');
-        runtimeError = error.message;
-        console.warn('Conduit presentation failed:', error);
-    } finally {
-        pendingPixels = null;
-    }
 }
 
 function placeholder(node, label) {
@@ -909,84 +813,40 @@ function paint(scene, width, height, guiScale) {
     }
     sizeCanvas(raster);
     stage.dataset.pixelPerfect = $('pixel-perfect').checked ? 'true' : 'false';
-    ctx.setTransform(raster.scale, 0, 0, raster.scale, 0, 0);
-    ctx.globalAlpha = 1;
-    ctx.fillStyle = '#23262d';
-    ctx.fillRect(0, 0, width / guiScale, height / guiScale);
-    ctx.imageSmoothingEnabled = false;
-    let drawn = 0;
-    let placeholders = 0;
     let loading = 0;
     for (const node of scene.draws) {
-        if (node.kind === 'image' && !node.file)
+        if (node.kind === 'image' && node.texture && !node.file) {
             void missingTexture(node.texture);
-        const [cx, cy, cw, ch] = node.clip;
-        const [, , w, h] = node.bounds;
-        if (cw <= 0 || ch <= 0 || w <= 0 || h <= 0 || node.alpha <= 0)
-            continue;
-        const p = node.properties;
-        ctx.save();
-        try {
-            ctx.beginPath();
-            ctx.rect(cx, cy, cw, ch);
-            ctx.clip();
-            ctx.globalAlpha = Math.max(0, Math.min(1, node.alpha * (Array.isArray(p.color) ? p.color[3] ?? 1 : 1)));
-            if (node.kind === 'label') {
-                text(node);
-                if (node.text || node.lines?.some(Boolean))
-                    ++drawn;
-                else if (placeholder(node, 'Empty text'))
-                    ++placeholders;
-            } else if (node.kind === 'image') {
-                if (!node.file) {
-                    if (placeholder(node, node.texture || 'Unbound texture'))
-                        ++placeholders;
-                    continue;
-                }
-                if (!bitmapCache.has(node.file)) {
-                    void image(node.file);
-                    ++loading;
-                    continue;
-                }
-                const img = bitmapCache.get(node.file);
-                if (!img) {
-                    if (placeholder(node, 'Image unavailable'))
-                        ++placeholders;
-                    continue;
-                }
-                ctx.imageSmoothingEnabled = !!p.bilinear;
-                let source = img;
-                const color = rgb(p.color);
-                if (color.some(c => c !== 255) || p.grayscale) {
-                    tintSurface.width = img.width;
-                    tintSurface.height = img.height;
-                    tintCtx.filter = p.grayscale ? 'grayscale(1)' : 'none';
-                    tintCtx.drawImage(img, 0, 0);
-                    tintCtx.filter = 'none';
-                    tintCtx.globalCompositeOperation = 'multiply';
-                    tintCtx.fillStyle = `rgb(${color.join(',')})`;
-                    tintCtx.fillRect(0, 0, img.width, img.height);
-                    tintCtx.globalCompositeOperation = 'destination-in';
-                    tintCtx.drawImage(img, 0, 0);
-                    tintCtx.globalCompositeOperation = 'source-over';
-                    source = tintSurface;
-                }
-                for (const q of node.quads || []) {
-                    ctx.drawImage(source, ...q.src, ...q.dst);
-                    ++drawn;
-                }
-            } else if (placeholder(node, p.renderer || p.renderer_name || node.kind)) {
-                ++placeholders;
-            }
-        } finally {
-            ctx.restore();
+            if (pending.has(`remote:${node.texture}`)) ++loading;
         }
     }
-    present(raster.width, raster.height);
-    const count = `${scene.control_count ?? 0} controls · ${drawn} draws`;
+    // The engine rasterizes the frame (sprites, nine-slices, Bedrock text, carets) into WASM memory.
+    call('set_scale', null, ['number'], [raster.scale]);
+    const ptr = call('render', 'number', ['number', 'number', 'number', 'number', 'number'],
+        [raster.width, raster.height, raster.scale, performance.now() / 1000, $('guides').checked ? 1 : 0]);
+    if (!ptr)
+        fail();
+    const size = raster.width * raster.height * 4;
+    const pixels = new Uint8ClampedArray(size);
+    pixels.set(module.HEAPU8.subarray(ptr, ptr + size));
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.globalAlpha = 1;
+    ctx.putImageData(new ImageData(pixels, raster.width, raster.height), 0, 0);
+    let placeholders = 0;
+    if ($('guides').checked) {
+        ctx.setTransform(raster.scale, 0, 0, raster.scale, 0, 0);
+        for (const node of scene.draws)
+            if ((node.kind === 'image' && !node.file) || node.kind === 'custom')
+                if (placeholder(node, node.kind === 'custom' ? (node.properties.renderer || 'custom') : (node.texture || 'Unbound texture')))
+                    ++placeholders;
+    }
+    const stats = JSON.parse(call('render_stats', 'string') || '{}');
+    const drawn = (stats.images || 0) + (stats.labels || 0);
+    setRenderer('software', 'jsonui CPU rasterizer · WebAssembly');
+    const count = `${scene.control_count ?? 0} controls · ${drawn} draws · ${stats.glyphs || 0} glyphs`;
     $('draw-count').textContent = placeholders ? `${count} · ${placeholders} guides` : count;
-    $('font-state').textContent = minecraftFonts.description;
-    $('font-state').title = minecraftFonts.description;
+    $('font-state').textContent = fontDescription;
+    $('font-state').title = fontDescription;
     const empty = $('empty');
     empty.hidden = drawn > 0 || placeholders > 0;
     if (!empty.hidden) {
@@ -998,12 +858,18 @@ function paint(scene, width, height, guiScale) {
 
 function tick(now) {
     requestAnimationFrame(tick);
+// Read-only hook for automated tests and debugging: the latest laid-out frame.
+globalThis.jsonuiPreviewFrame = () => frame;
     const dt = lastTime ? Math.min(.25, (now - lastTime) / 1000) : 0;
     lastTime = now;
     if (engineStopped || !selected || busy || stage.clientWidth < 2 || stage.clientHeight < 2 || document.hidden)
         return;
     const dpr = window.devicePixelRatio || 1;
     if (dpr !== lastDpr) { lastDpr = dpr; dirty = true; }
+    if (editingNow && now - lastBlink > 250) {
+        lastBlink = now;
+        dirty = true;
+    }
     if (!dirty && (!playing || !frame?.animating))
         return;
     dirty = false;
@@ -1049,7 +915,8 @@ const editor = $('text-input');
 const touchPointers = new Map();
 let composing = false;
 function syncTextFocus() {
-    if (call('text_focus', 'number')) {
+    editingNow = !!call('text_focus', 'number');
+    if (editingNow) {
         if (document.activeElement !== editor)
             editor.focus({ preventScroll: true });
     }
@@ -1074,7 +941,7 @@ for (const [name, phase] of [['pointerdown', 0], ['pointerup', 1], ['pointercanc
         if (touch && phase === 3) {
             const [, y] = point(event);
             if (touch.scrolling || Math.abs(y - touch.start) > 5) {
-                const raw = call('scroll', 'string', ['number', 'number', 'number'], [touch.x, touch.start, touch.y - y]);
+                const raw = call('pan', 'string', ['number', 'number', 'number'], [touch.x, touch.start, touch.y - y]);
                 if (raw && JSON.parse(raw).length) {
                     if (!touch.scrolling) inputResult(call('pointer', 'string', ['number', 'number', 'number', 'number'], [2, event.pointerId, ...point(event)]));
                     touch.scrolling = true;
@@ -1098,17 +965,44 @@ stage.addEventListener('lostpointercapture', event => {
     if (engineStopped || !selected || busy) return;
     inputResult(call('pointer', 'string', ['number', 'number', 'number', 'number'], [2, event.pointerId, ...point(event)]));
 });
+// Edit-box commands (engine edit_key order): left, right, up, down, home, end, backspace,
+// delete, enter, select all, escape, submit.
+const editKeys = { ArrowLeft: 0, ArrowRight: 1, ArrowUp: 2, ArrowDown: 3, Home: 4, End: 5,
+    Backspace: 6, Delete: 7, Enter: 8, Escape: 10 };
 function key(event) {
     if (engineStopped || busy || !selected || event.isComposing || composing)
         return;
-    const editing = document.activeElement === editor;
-    if (editing && event.key === 'Backspace') {
-        event.preventDefault();
-        inputResult(call('key', 'string', ['number'], [7]));
+    const editing = !!call('text_focus', 'number');
+    const modifier = event.ctrlKey || event.metaKey;
+    if (editing) {
+        if (modifier && event.key.toLowerCase() === 'a') {
+            event.preventDefault();
+            inputResult(call('edit_key', 'string', ['number', 'number'], [9, 0]));
+            return;
+        }
+        if (modifier)
+            return; // copy, cut and paste arrive as clipboard events on the text proxy
+        if (event.key === 'Tab') {
+            event.preventDefault();
+            inputResult(call('key', 'string', ['number'], [event.shiftKey ? 5 : 4]));
+            syncTextFocus();
+            return;
+        }
+        const command = editKeys[event.key];
+        if (command !== undefined) {
+            event.preventDefault();
+            inputResult(call('edit_key', 'string', ['number', 'number'], [command, event.shiftKey ? 1 : 0]));
+            syncTextFocus();
+        }
         return;
     }
-    if (editing && event.key !== 'Tab' && event.key !== 'Enter')
+    // Keyboard buttons that screens bind through global/focused button_mappings.
+    const button = { Escape: 'button.menu_exit', Backspace: 'button.menu_cancel' }[event.key];
+    if (button) {
+        event.preventDefault();
+        inputResult(call('button', 'string', ['string', 'number'], [button, 1]));
         return;
+    }
     const action = { ArrowLeft: 0, ArrowRight: 1, ArrowUp: 2, ArrowDown: 3,
         Tab: event.shiftKey ? 5 : 4, Enter: 6, ' ': 6 }[event.key];
     if (action !== undefined) {
@@ -1128,6 +1022,31 @@ function commitText() {
     inputResult(call('text', 'string', ['string'], [editor.value]));
     editor.value = '';
 }
+editor.addEventListener('copy', event => {
+    if (engineStopped || !selected || busy) return;
+    event.preventDefault();
+    event.clipboardData.setData('text/plain', call('selection', 'string') || '');
+});
+editor.addEventListener('cut', event => {
+    if (engineStopped || !selected || busy) return;
+    event.preventDefault();
+    const text = call('selection', 'string') || '';
+    event.clipboardData.setData('text/plain', text);
+    if (text) inputResult(call('edit_key', 'string', ['number', 'number'], [6, 0]));
+});
+editor.addEventListener('paste', event => {
+    if (engineStopped || !selected || busy) return;
+    event.preventDefault();
+    const text = event.clipboardData.getData('text/plain');
+    if (text) inputResult(call('text', 'string', ['string'], [text]));
+});
+editor.addEventListener('blur', event => {
+    // Clicking outside the preview ends text entry, as clicking elsewhere does in the game.
+    if (engineStopped || !selected || busy || !editingNow) return;
+    if (event.relatedTarget && stage.contains(event.relatedTarget)) return;
+    inputResult(call('edit_deselect', 'string'));
+    editingNow = false;
+});
 editor.addEventListener('compositionstart', () => {
     composing = true;
 });
@@ -1142,14 +1061,16 @@ editor.addEventListener('input', event => {
 editor.addEventListener('beforeinput', event => {
     if (event.inputType === 'deleteContentBackward' && !editor.value && !engineStopped && selected && !busy) {
         event.preventDefault();
-        inputResult(call('key', 'string', ['number'], [7]));
+        inputResult(call('edit_key', 'string', ['number', 'number'], [6, 0]));
     }
 });
 stage.addEventListener('wheel', event => {
     if (engineStopped || busy || !selected)
         return;
     event.preventDefault();
-    inputResult(call('scroll', 'string', ['number', 'number', 'number'], [...point(event), event.deltaY / 10]));
+    // One wheel notch scrolls the view by its scroll_speed (GUI units).
+    const notches = event.deltaMode === 1 ? event.deltaY / 3 : event.deltaMode === 2 ? event.deltaY * 3 : event.deltaY / 100;
+    inputResult(call('scroll', 'string', ['number', 'number', 'number'], [...point(event), notches]));
 }, { passive: false });
 async function run(task) {
     if (busy)
@@ -1210,23 +1131,16 @@ $('asset-retry').onclick = () => {
 };
 $('font-files').onchange = event => run(async () => {
     for (const file of event.target.files) {
-        if (!validRelative(file.name) || file.name.includes('/') || !/\.(ttf|otf|woff2|png)$/i.test(file.name))
+        if (!validRelative(file.name) || file.name.includes('/') || !/\.(ttf|otf|png|json|fontdata|dat)$/i.test(file.name))
             continue;
         if (file.size > 32 * 1024 * 1024)
             throw Error(`Font ${file.name} exceeds 32 MiB`);
-        const destination = `/custom/font/${file.name}`;
-        write(destination, new Uint8Array(await file.arrayBuffer()));
-        bitmapCache.delete(destination);
-        for (const [kind, cached] of fontFaces) {
-            if (cached.path === destination) {
-                document.fonts.delete(cached.font);
-                fontFaces.delete(kind);
-                minecraftFonts.faces.delete(kind);
-            }
-        }
+        // Smooth MSDF pages live under font/smooth/ in the vanilla pack.
+        const folder = /^smooth_[0-9a-f]{2}\.|^remapping\.dat$/i.test(file.name) ? 'font/smooth' : 'font';
+        write(`/custom/${folder}/${file.name}`, new Uint8Array(await file.arrayBuffer()));
     }
-    await loadFonts();
-    assetStatus(minecraftFonts.description);
+    loadFonts();
+    assetStatus(fontDescription);
     event.target.value = '';
 });
 $('texture-files').onchange = event => run(async () => {
@@ -1381,12 +1295,6 @@ resizeViewport();
 document.addEventListener('visibilitychange', fitCanvas);
 new ResizeObserver(fitCanvas).observe(stage);
 window.addEventListener('resize', fitCanvas);
-canvas.addEventListener('webglcontextlost', event => {
-    event.preventDefault();
-    conduitAvailable = false;
-    setRenderer('software', 'Canvas fallback · WebGL context lost');
-    dirty = true;
-});
 roots = ['/custom', '/vanilla', '/demo'];
 // Source editing is independent of the WASM module and optional assets. Seed the
 // document before awaiting anything that might fail (including the module import).
@@ -1411,11 +1319,10 @@ async function initialTemplates() {
 async function startEngine() {
     try {
         const { default: createModule } = await import('./jsonui-preview.js');
-        module = await createModule({ canvas, printErr: console.warn, copyUiPixels, measureUiText });
-        // Attach callbacks after initialization as well, for modularized builds.
-        module.copyUiPixels = copyUiPixels;
-        module.measureUiText = measureUiText;
+        module = await createModule({ printErr: console.warn });
         bridge = createWasmBridge(module, stopEngine);
+        if (!module.HEAPU8)
+            throw Error('WebAssembly heap export missing; rebuild the preview.');
         fs = module.FS;
         if (!fs || typeof fs.mkdirTree !== 'function' || typeof fs.writeFile !== 'function')
             throw Error('WebAssembly filesystem export missing; rebuild the preview.');

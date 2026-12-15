@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cmath>
 #include <cstdint>
 #include <string>
 #include <string_view>
@@ -23,7 +24,28 @@ class Value {
     explicit Value(double v) : storage_(v) {
     }
 
-    explicit Value(int v) : storage_(static_cast<double>(v)) {
+    explicit Value(int v) : storage_(static_cast<std::int64_t>(v)) {
+    }
+
+    explicit Value(long v) : storage_(static_cast<std::int64_t>(v)) {
+    }
+
+    explicit Value(long long v) : storage_(static_cast<std::int64_t>(v)) {
+    }
+
+    explicit Value(unsigned v) : storage_(static_cast<std::int64_t>(v)) {
+    }
+
+    explicit Value(unsigned long v) : storage_(static_cast<std::int64_t>(v)) {
+    }
+
+    explicit Value(unsigned long long v) : storage_(static_cast<std::int64_t>(v)) {
+    }
+
+    static Value Integer(std::int64_t v) {
+        Value result;
+        result.storage_ = v;
+        return result;
     }
 
     explicit Value(std::string v) : storage_(std::move(v)) {
@@ -47,7 +69,10 @@ class Value {
     }
 
     Type GetType() const noexcept {
-        return storage_.valueless_by_exception() ? Type::Null : static_cast<Type>(storage_.index());
+        if (storage_.valueless_by_exception())
+            return Type::Null;
+        const auto index = storage_.index();
+        return index == 6 ? Type::Number : static_cast<Type>(index);
     }
 
     bool IsNull() const noexcept {
@@ -59,7 +84,24 @@ class Value {
     }
 
     bool IsNumber() const noexcept {
+        return std::holds_alternative<double>(storage_) || std::holds_alternative<std::int64_t>(storage_);
+    }
+
+    // True for JSON integer tokens (e.g. 2) and integral program values; false for reals (2.0).
+    bool IsInteger() const noexcept {
+        return std::holds_alternative<std::int64_t>(storage_);
+    }
+
+    bool IsReal() const noexcept {
         return std::holds_alternative<double>(storage_);
+    }
+
+    std::int64_t IntegerOr(std::int64_t fallback = 0) const noexcept {
+        if (const auto* i = std::get_if<std::int64_t>(&storage_))
+            return *i;
+        if (const auto* d = std::get_if<double>(&storage_))
+            return std::isfinite(*d) && std::fabs(*d) < 9.2e18 ? static_cast<std::int64_t>(*d) : fallback;
+        return fallback;
     }
 
     bool IsString() const noexcept {
@@ -103,8 +145,11 @@ class Value {
     }
 
     double NumberOr(double fallback = 0) const noexcept {
-        const auto* v = GetIf<double>();
-        return v ? *v : fallback;
+        if (const auto* v = GetIf<double>())
+            return *v;
+        if (const auto* i = GetIf<std::int64_t>())
+            return static_cast<double>(*i);
+        return fallback;
     }
 
     bool BoolOr(bool fallback = false) const noexcept {
@@ -132,10 +177,12 @@ class Value {
     bool Equivalent(const Value& other) const;
 
     static bool Parse(std::string_view text, Value& out, std::string& error);
+    // Display text for a scalar: strings verbatim, integers in decimal, reals without a trailing ".0".
+    std::string Text() const;
     std::string Dump(int indent = -1) const;
 
   private:
-    using Storage = std::variant<std::monostate, bool, double, std::string, Array, Object>;
+    using Storage = std::variant<std::monostate, bool, double, std::string, Array, Object, std::int64_t>;
     Storage storage_;
 
     template <class T> const T& OrEmpty() const noexcept {

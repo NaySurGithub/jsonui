@@ -5,6 +5,7 @@
 #include <jsonui/jsonui.hpp>
 #include <stdexcept>
 #include <unordered_map>
+#include <utility>
 
 namespace jsonui {
 namespace {
@@ -114,11 +115,15 @@ struct data_source final : engine::UiData {
 }
 
 struct context::impl {
+    jsonui::platform profile = jsonui::platform::windows_desktop;
+    bindings natives = jsonui::native_variables(jsonui::platform::windows_desktop);
     std::shared_ptr<library> lib;
     std::vector<std::filesystem::path> roots;
     std::vector<std::string> problems;
     bool packs = true;
     std::shared_ptr<assets> resources;
+    std::shared_ptr<font_system> fonts = std::make_shared<font_system>();
+    std::string locale = "en_US";
 };
 
 struct screen::impl {
@@ -128,6 +133,10 @@ struct screen::impl {
     data_source data;
     services svc;
     std::shared_ptr<assets> resources;
+    std::shared_ptr<const font_system> fonts;
+    float gui_scale = 1;
+    std::unordered_map<std::string, float> scroll_ranges;
+    std::vector<sound_event> sounds;
     engine::AnimHost anim;
     detail::widget_state widgets;
     build_report report;
@@ -165,6 +174,7 @@ bool context::load(std::vector<std::filesystem::path> roots, bool packs) {
         candidate->SetPackRoots(std::move(paths));
     else
         candidate->SetRoots(std::move(paths));
+    candidate->SetNativeVariables(p->natives);
     const bool scanned = candidate->Scan();
     candidate->GlobalVariables();
     p->problems = candidate->Problems();
@@ -172,11 +182,69 @@ bool context::load(std::vector<std::filesystem::path> roots, bool packs) {
     if (!scanned)
         return false;
     p->resources = std::make_shared<assets>(packs ? roots : std::vector<std::filesystem::path>{});
-    p->resources->load_language("en_US");
+    p->resources->load_language(p->locale);
+    auto fonts = std::make_shared<font_system>();
+    fonts->set_locale(p->locale);
+    fonts->load(packs ? roots : std::vector<std::filesystem::path>{});
+    p->fonts = std::move(fonts);
     p->lib = std::move(candidate);
     p->roots = std::move(roots);
     p->packs = packs;
     return true;
+}
+
+void context::set_platform(jsonui::platform profile) {
+    p->profile = profile;
+    set_native_variables(jsonui::native_variables(profile));
+}
+
+jsonui::platform context::current_platform() const {
+    return p->profile;
+}
+
+void context::set_native_variable(std::string_view name, value v) {
+    if (!name.starts_with('$'))
+        throw std::invalid_argument("jsonui: variable name must start with $");
+    auto natives = p->natives;
+    natives.insert_or_assign(std::string(name), std::move(v));
+    set_native_variables(std::move(natives));
+}
+
+void context::set_native_variables(bindings natives) {
+    p->natives = std::move(natives);
+    if (p->lib)
+        p->lib->SetNativeVariables(p->natives);
+}
+
+const bindings& context::native_variables() const {
+    return p->natives;
+}
+
+std::shared_ptr<const jsonui::assets> context::resources() const {
+    return p->resources;
+}
+
+std::shared_ptr<const font_system> context::fonts() const {
+    return p->fonts;
+}
+
+void context::set_asset_roots(std::vector<std::filesystem::path> roots) {
+    p->resources = std::make_shared<assets>(roots);
+    p->resources->load_language(p->locale);
+    auto fonts = std::make_shared<font_system>();
+    fonts->set_locale(p->locale);
+    fonts->load(std::move(roots));
+    p->fonts = std::move(fonts);
+}
+
+void context::set_locale(std::string locale) {
+    p->locale = std::move(locale);
+    if (p->resources)
+        p->resources->load_language(p->locale);
+    auto fonts = std::make_shared<font_system>();
+    fonts->set_locale(p->locale);
+    fonts->load(p->resources ? p->resources->roots() : std::vector<std::filesystem::path>{});
+    p->fonts = std::move(fonts);
 }
 
 bool context::load_packs(std::vector<std::filesystem::path> roots) {
@@ -228,6 +296,7 @@ screen context::create_document(value document, std::string_view reference, bind
     state->reference = reference;
     state->variables = std::move(variables);
     state->resources = p->resources;
+    state->fonts = p->fonts;
     return screen(std::move(state));
 }
 
@@ -243,6 +312,7 @@ screen context::create(std::string_view reference, bindings variables) {
     s->reference = reference;
     s->variables = std::move(variables);
     s->resources = p->resources;
+    s->fonts = p->fonts;
     return screen(std::move(s));
 }
 
@@ -341,6 +411,15 @@ void screen::set_factory(std::string_view name, std::vector<factory_item> rows) 
     p->dirty = true;
 }
 
+void screen::set_gui_scale(float scale) {
+    if (!std::isfinite(scale) || scale <= 0)
+        throw std::invalid_argument("jsonui: invalid gui scale");
+    if (p->gui_scale != scale) {
+        p->gui_scale = scale;
+        p->dirty = true;
+    }
+}
+
 void screen::set_services(services svc) {
     p->svc = std::move(svc);
     p->dirty = true;
@@ -358,6 +437,10 @@ animation_notifications screen::take_animation_notifications() {
         return a.time < b.time;
     });
     return result;
+}
+
+std::vector<sound_event> screen::take_sounds() {
+    return std::exchange(p->sounds, {});
 }
 
 void screen::set_control_property(std::string_view path, std::string_view property, value v) {
@@ -387,6 +470,53 @@ void screen::apply_input(const std::vector<input_event>& events) {
         if ((event.phase == input_phase::activate || event.phase == input_phase::change) &&
             !event.action.empty())
             p->anim.Fire(event.action);
+        if (event.phase == input_phase::focus) {
+            // Scroll views keep the focused control inside their viewport (gamepad/keyboard navigation).
+            const auto& controls = p->output.controls;
+            for (std::size_t i = 0; i < controls.size(); ++i) {
+                if (controls[i].path != event.path)
+                    continue;
+                const auto& target = controls[i];
+                for (auto at = target.parent_index; at != no_control && at < controls.size();
+                     at = controls[at].parent_index) {
+                    const auto& view = controls[at];
+                    if (view.type != "scroll_view")
+                        continue;
+                    const auto& clip = view.bounds; // the visible region of the scroll view
+                    float delta = 0;
+                    if (target.bounds.y < clip.y)
+                        delta = target.bounds.y - clip.y;
+                    else if (target.bounds.y + target.bounds.height > clip.y + clip.height)
+                        delta = std::min(target.bounds.y - clip.y,
+                                         target.bounds.y + target.bounds.height - (clip.y + clip.height));
+                    if (delta != 0 && view.scroll_range > 0)
+                        p->widgets.scroll_offsets[view.path] =
+                            std::clamp(view.scroll_offset + delta, 0.f, view.scroll_range);
+                    break;
+                }
+                break;
+            }
+        }
+        if (event.phase == input_phase::activate && p->sounds.size() < 256) {
+            for (const auto& c : p->output.controls) {
+                if (c.path != event.path)
+                    continue;
+                if (c.type == "button" || c.type == "toggle" || c.type == "dropdown") {
+                    const auto* name = c.properties.Find("sound_name");
+                    const auto* volume = c.properties.Find("sound_volume");
+                    const auto* pitch = c.properties.Find("sound_pitch");
+                    sound_event sound;
+                    sound.name = name && name->IsString() ? name->StringOrEmpty() : "random.click";
+                    sound.volume =
+                        volume && volume->IsNumber() ? static_cast<float>(volume->NumberOr()) : 1.f;
+                    sound.pitch = pitch && pitch->IsNumber() ? static_cast<float>(pitch->NumberOr()) : 1.f;
+                    sound.control_path = c.path;
+                    if (!sound.name.empty())
+                        p->sounds.push_back(std::move(sound));
+                }
+                break;
+            }
+        }
         p->dirty = true;
     }
 }
@@ -423,6 +553,9 @@ const frame& screen::layout(extent viewport) {
         return p->output;
     auto svc = p->svc;
     svc.anim = &p->anim;
+    if (!svc.fonts && !svc.textWidth)
+        svc.fonts = p->fonts;
+    svc.guiScale = p->gui_scale;
 
     bindings stateScratch, overrideScratch;
     const auto externalState = svc.controlProperties;
@@ -493,6 +626,9 @@ const frame& screen::layout(extent viewport) {
         auto v = p->animation(name, ns);
         return v.IsObject() || !fallback ? v : fallback(name, ns);
     };
+    std::unordered_map<std::string, float> writes;
+    svc.scrollRanges = &p->scroll_ranges;
+    svc.scrollWrites = &writes;
     p->output.viewport = viewport;
     p->output.controls.clear();
     p->output.draws.clear();
@@ -511,6 +647,13 @@ const frame& screen::layout(extent viewport) {
         p->anim.animating = false;
     }
     p->widgets.prune(previous, p->anim.liveInstances);
+    p->scroll_ranges.clear();
+    for (auto& [key, v] : writes) {
+        if (key.starts_with("\x01range:"))
+            p->scroll_ranges[key.substr(7)] = v;
+        else
+            p->widgets.scroll_offsets[key] = v;
+    }
     std::stable_sort(p->output.draws.begin(), p->output.draws.end(), [&](auto a, auto b) {
         return p->output.controls[a.control_index].layer < p->output.controls[b.control_index].layer;
     });

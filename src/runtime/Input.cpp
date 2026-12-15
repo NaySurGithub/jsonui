@@ -5,6 +5,9 @@
 #include <algorithm>
 #include <cmath>
 #include <iterator>
+#include <optional>
+#include <span>
+#include <string>
 #include <utility>
 
 namespace jsonui {
@@ -24,27 +27,64 @@ std::string property(const control& node, const char* name) {
     return {};
 }
 
+bool mapping_flag(const value& mapping, std::string_view key, bool fallback) {
+    const auto* entry = mapping.Find(key);
+    if (!entry)
+        return fallback;
+    if (entry->IsBool())
+        return entry->BoolOr();
+    if (entry->IsNumber())
+        return entry->NumberOr() != 0;
+    return fallback;
+}
+
+// A button_mappings entry, normalised. mapping_type is pressed (default), focused or global; scope
+// is view (default: the control itself) or controller (the control or anything inside it).
+struct mapping_view {
+    std::string_view from, to, type, scope;
+    bool select, deselect, consume;
+};
+
+std::optional<mapping_view> read_mapping(const value& mapping) {
+    const auto* from = mapping.Find("from_button_id");
+    const auto* to = mapping.Find("to_button_id");
+    if (!from || !to || !from->IsString() || !to->IsString() || mapping_flag(mapping, "ignored", false))
+        return std::nullopt;
+    const auto text = [&](std::string_view key, std::string_view fallback) -> std::string_view {
+        const auto* entry = mapping.Find(key);
+        return entry && entry->IsString() ? std::string_view(entry->StringOrEmpty()) : fallback;
+    };
+    return mapping_view{from->StringOrEmpty(),
+                        to->StringOrEmpty(),
+                        text("mapping_type", "pressed"),
+                        text("scope", "view"),
+                        mapping_flag(mapping, "handle_select", true),
+                        mapping_flag(mapping, "handle_deselect", true),
+                        mapping_flag(mapping, "consume_event", true)};
+}
+
+std::span<const value> mappings_of(const control& c) {
+    const auto* mappings = c.properties.Find("button_mappings");
+    if (!mappings || !mappings->IsArray())
+        return {};
+    return mappings->ArrayOrEmpty();
+}
+
 input_event event(const control& c, input_phase phase, int pointer = 0, float x = 0, float y = 0) {
     input_event result{phase, c.path, property(c, "button_id"), c.collection, c.index, pointer, x, y};
-    if (const auto* mappings = c.properties.Find("button_mappings"); mappings && mappings->IsArray()) {
-        for (const auto& mapping : mappings->ArrayOrEmpty()) {
-            const auto* from = mapping.Find("from_button_id");
-            const auto* to = mapping.Find("to_button_id");
-            const auto* type = mapping.Find("mapping_type");
-            const auto* ignored = mapping.Find("ignored");
-            if (ignored && ignored->IsBool() && ignored->BoolOr())
-                continue;
-            if (!from || !to || !from->IsString() || !to->IsString())
-                continue;
-            const auto kind = type ? type->StringOr("pressed") : "pressed";
-            if (from->StringOrEmpty() != "button.menu_select" && from->StringOrEmpty() != "button.menu_ok")
-                continue;
-            if ((phase == input_phase::press && kind == "pressed") ||
-                (phase == input_phase::activate && (kind == "pressed" || kind == "released"))) {
-                result.action = to->StringOrEmpty();
-                break;
-            }
-        }
+    if (phase != input_phase::press && phase != input_phase::activate)
+        return result;
+    for (const auto& entry : mappings_of(c)) {
+        const auto mapping = read_mapping(entry);
+        if (!mapping || (mapping->from != "button.menu_select" && mapping->from != "button.menu_ok"))
+            continue;
+        if (mapping->type == "global")
+            continue; // global mappings are routed through input_router::button
+        if (phase == input_phase::press ? !mapping->select : !mapping->deselect)
+            continue;
+        result.action = std::string(mapping->to);
+        if (mapping->consume)
+            break;
     }
     return result;
 }
@@ -133,6 +173,31 @@ std::vector<input_event> input_router::drag(const frame& scene, capture& held, f
         e.action = property(*c, "slider_track_button");
         return {std::move(e)};
     }
+    if (held.kind == capture_kind::button) {
+        // A press that travels inside a touch-mode scroll view becomes a content drag (gesture scrolling).
+        if (std::hypot(x - held.start_x, y - held.start_y) < 4)
+            return {};
+        const control* view = owner(scene, c, "scroll_view");
+        const auto* touch = view ? view->properties.Find("touch_mode") : nullptr;
+        if (!view || !touch || !touch->BoolOr(false) || view->scroll_range <= 0)
+            return {};
+        auto cancelled = held.event;
+        cancelled.phase = input_phase::cancel;
+        held.event = event(*view, input_phase::press, held.event.pointer, held.start_x, held.start_y);
+        held.kind = capture_kind::pan;
+        held.last_value = view->scroll_offset;
+        std::vector<input_event> out{std::move(cancelled)};
+        append(out, drag(scene, held, x, y));
+        return out;
+    }
+    if (held.kind == capture_kind::pan && c->type == "scroll_view") {
+        const float offset =
+            std::clamp(static_cast<float>(held.last_value) - (y - held.start_y), 0.f, c->scroll_range);
+        held.moved = true;
+        if (std::abs(offset - c->scroll_offset) <= 1.e-5f)
+            return {};
+        return {change(*c, "#scroll_offset", value(double(offset)), held.event.pointer, x, y)};
+    }
     if (held.kind == capture_kind::scrollbar && c->scroll_track.height > 0) {
         const auto* scroll = owner(scene, c, "scroll_view");
         const float travel = c->scroll_track.height - c->bounds.height;
@@ -150,14 +215,28 @@ std::vector<input_event> input_router::drag(const frame& scene, capture& held, f
 
 std::vector<input_event> input_router::press(const frame& scene, int pointer, float x, float y) {
     auto events = cancel(pointer);
-    if (const auto* c = target(scene, x, y)) {
+    const auto* hit = target(scene, x, y);
+    if (!editing_.empty() && (!hit || hit->path != editing_))
+        events.push_back({input_phase::deselect, std::exchange(editing_, {})});
+    if (const auto* c = hit) {
         if (detail::focusable(*c))
             append(events, focus(scene, c));
+        if (c->type == "edit_box" && c->enabled && editing_ != c->path) {
+            editing_ = c->path;
+            events.push_back(event(*c, input_phase::select, pointer, x, y));
+        }
         capture held;
         held.event = event(*c, input_phase::press, pointer, x, y);
         held.kind = c->type == "slider"          ? capture_kind::slider
                     : c->scroll_track.height > 0 ? capture_kind::scrollbar
-                                                 : capture_kind::button;
+                    : c->type == "scroll_view" && c->properties.Find("touch_mode") &&
+                            c->properties.Find("touch_mode")->BoolOr(false)
+                        ? capture_kind::pan
+                        : capture_kind::button;
+        held.start_x = x;
+        held.start_y = y;
+        if (held.kind == capture_kind::pan)
+            held.last_value = c->scroll_offset;
         if (held.kind == capture_kind::slider) {
             held.last_value = detail::slider_value(c->property_bag);
             if (c->slider_thumb.contains(x, y)) {
@@ -217,7 +296,7 @@ std::vector<input_event> input_router::release(const frame& scene, int pointer, 
     auto result = drag(scene, held, x, y);
     result.push_back(event(*c, input_phase::release, pointer, x, y));
     if (held.kind == capture_kind::button) {
-        if (const auto* under = target(scene, x, y); under && under->path == c->path)
+        if (const auto* under = target(scene, x, y); under && under->path == c->path && c->type != "edit_box")
             result.push_back(event(*c, input_phase::activate, pointer, x, y));
     }
     return result;
@@ -234,6 +313,23 @@ std::vector<input_event> input_router::cancel(int pointer) {
 }
 
 std::vector<input_event> input_router::navigate(const frame& scene, focus_direction direction) {
+    if (!editing_.empty()) {
+        switch (direction) {
+        case focus_direction::left:
+            return key(scene, edit_key::left);
+        case focus_direction::right:
+            return key(scene, edit_key::right);
+        case focus_direction::up:
+            return key(scene, edit_key::up);
+        case focus_direction::down:
+            return key(scene, edit_key::down);
+        default: {
+            std::vector<input_event> out{{input_phase::deselect, std::exchange(editing_, {})}};
+            append(out, navigate(scene, direction));
+            return out;
+        }
+        }
+    }
     const auto current = detail::find_path(scene, focus_);
     if (detail::focusable(scene, current, detail::modal_boundary(scene))) {
         const auto& c = scene.controls[current];
@@ -264,26 +360,111 @@ std::vector<input_event> input_router::navigate(const frame& scene, focus_direct
 
 std::vector<input_event> input_router::activate(const frame& scene) {
     const auto* c = lookup(scene, focus_);
-    return c && detail::focusable(*c) ? std::vector<input_event>{event(*c, input_phase::activate)}
-                                      : std::vector<input_event>{};
+    if (!c || !detail::focusable(*c))
+        return {};
+    if (c->type == "edit_box") {
+        if (editing_ == c->path)
+            return key(scene, edit_key::enter);
+        return select_edit(scene, true);
+    }
+    return {event(*c, input_phase::activate)};
+}
+
+std::vector<input_event> input_router::select_edit(const frame& scene, bool selected) {
+    if (!selected) {
+        if (editing_.empty())
+            return {};
+        return {{input_phase::deselect, std::exchange(editing_, {})}};
+    }
+    const auto* c = lookup(scene, focus_);
+    if (!c || c->type != "edit_box" || editing_ == c->path)
+        return {};
+    std::vector<input_event> out;
+    if (!editing_.empty())
+        out.push_back({input_phase::deselect, std::exchange(editing_, {})});
+    editing_ = c->path;
+    out.push_back(event(*c, input_phase::select));
+    return out;
 }
 
 std::vector<input_event> input_router::text(const frame& scene, std::string_view text) {
-    const auto* c = lookup(scene, focus_);
-    if (!c || c->type != "edit_box" || text.empty())
+    if (text.empty())
         return {};
+    std::vector<input_event> out;
+    if (editing_.empty())
+        out = select_edit(scene, true);
+    const auto* c = lookup(scene, editing_);
+    if (!c || c->type != "edit_box")
+        return out;
     auto result = event(*c, input_phase::text);
     result.text = text;
-    return {std::move(result)};
+    out.push_back(std::move(result));
+    return out;
 }
 
 std::vector<input_event> input_router::backspace(const frame& scene) {
-    const auto* c = lookup(scene, focus_);
+    if (editing_.empty()) {
+        auto out = select_edit(scene, true);
+        if (editing_.empty())
+            return out;
+        append(out, key(scene, edit_key::backspace));
+        return out;
+    }
+    return key(scene, edit_key::backspace);
+}
+
+std::vector<input_event> input_router::key(const frame& scene, edit_key command, bool extend) {
+    const auto* c = editing_.empty() ? nullptr : lookup(scene, editing_);
     if (!c || c->type != "edit_box")
         return {};
+    std::vector<input_event> out;
+    const auto* newline = c->properties.Find("enabled_newline");
+    const bool multiline = newline && newline->BoolOr(false);
+    if (command == edit_key::escape || command == edit_key::submit ||
+        (command == edit_key::enter && !multiline)) {
+        auto finish = event(*c, input_phase::text);
+        finish.command = static_cast<int>(edit_key::submit);
+        out.push_back(std::move(finish));
+        out.push_back({input_phase::deselect, std::exchange(editing_, {})});
+        return out;
+    }
     auto result = event(*c, input_phase::text);
-    result.erase = true;
-    return {std::move(result)};
+    result.command = static_cast<int>(command);
+    result.erase = command == edit_key::backspace;
+    result.extend = extend;
+    out.push_back(std::move(result));
+    return out;
+}
+
+std::vector<input_event> input_router::button(const frame& scene, std::string_view id, bool down) {
+    std::vector<input_event> events;
+    const auto boundary = detail::modal_boundary(scene);
+    const auto focusIndex = focus_.empty() ? no_control : detail::find_path(scene, focus_);
+    // Deepest controls get the first chance to handle the button, so walk the tree backwards.
+    for (auto i = scene.controls.size(); i-- > 0;) {
+        const auto& node = scene.controls[i];
+        if (!node.enabled || !detail::within(scene, i, boundary))
+            continue;
+        for (const auto& entry : mappings_of(node)) {
+            const auto mapping = read_mapping(entry);
+            if (!mapping || mapping->from != id || (down ? !mapping->select : !mapping->deselect))
+                continue;
+            if (!down && mapping->select && !entry.Find("handle_deselect"))
+                continue; // by default a mapping fires once, when the button goes down
+            bool applies = mapping->type == "global";
+            if (mapping->type == "focused" && focusIndex != no_control)
+                applies =
+                    mapping->scope == "controller" ? detail::within(scene, focusIndex, i) : focusIndex == i;
+            if (!applies)
+                continue;
+            auto e = event(node, input_phase::activate);
+            e.action = std::string(mapping->to);
+            events.push_back(std::move(e));
+            if (mapping->consume)
+                return events;
+        }
+    }
+    return events;
 }
 
 std::vector<input_event> input_router::scroll(const frame& scene, float x, float y, float amount) {
@@ -297,8 +478,12 @@ std::vector<input_event> input_router::scroll(const frame& scene, float x, float
     }
     if (!best || !std::isfinite(amount))
         return {};
+    float speed = 15;
+    if (const auto* v = best->properties.Find("scroll_speed");
+        v && v->IsNumber() && std::isfinite(v->NumberOr()))
+        speed = static_cast<float>(v->NumberOr());
     auto result = event(*best, input_phase::scroll, 0, x, y);
-    result.wheel = amount;
+    result.wheel = amount * speed;
     return {std::move(result)};
 }
 
@@ -307,6 +492,8 @@ std::vector<input_event> input_router::reconcile(const frame& scene) {
     const auto modal = detail::modal_boundary(scene);
     if (!focus_.empty() && !detail::focusable(scene, detail::find_path(scene, focus_), modal))
         result = focus(scene, nullptr);
+    if (!editing_.empty() && !lookup(scene, editing_))
+        result.push_back({input_phase::deselect, std::exchange(editing_, {})});
     if (!hover_.empty() && !lookup(scene, hover_))
         append(result, leave());
     for (auto it = captures_.begin(); it != captures_.end();) {

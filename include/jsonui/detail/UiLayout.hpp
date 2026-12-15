@@ -15,6 +15,10 @@
 #include <unordered_set>
 #include <vector>
 
+namespace jsonui {
+class font_system;
+}
+
 namespace jsonui::engine {
 struct FactoryItem {
     std::string id;
@@ -160,6 +164,13 @@ struct UiServices {
     std::function<bool(const std::string& texture, int& width, int& height)> textureBaseSize;
     std::function<std::shared_ptr<const AsepriteAnimation>(const std::string& texture)> textureAnimation;
     std::function<std::string(const std::string& key)> localize;
+    // When set, label measurement uses the Bedrock text layout engine (fonts from the pack).
+    std::shared_ptr<const font_system> fonts;
+    float guiScale = 1;
+    // Scroll ranges from the previous layout (for jump_to_bottom_on_update) and offsets the
+    // layout itself decided this pass (written back to the widget state).
+    const std::unordered_map<std::string, float>* scrollRanges = nullptr;
+    std::unordered_map<std::string, float>* scrollWrites = nullptr;
 };
 
 struct LNode {

@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { packEntries, validRelative, previewRaster, caseIndex, casePath } from '../web/pack-import.js';
 import { zipReader } from '../web/zip.js';
-import { parseJsonc, hostPayload, documentDefinitions } from '../web/preview-data.js';
+import { parseJsonc, hostPayload, documentDefinitions, platformForProfile } from '../web/preview-data.js';
 const paths = (names, name) => packEntries(names.map(name => ({name})), name).map(e => e.path);
 test('UI-only, nested UI-only and full pack roots resolve correctly', () => {
     assert.deepEqual(paths(['_ui_defs.json','common.json','sub/test.json'], 'ui.zip'), ['ui/_ui_defs.json','ui/common.json','ui/sub/test.json']);
@@ -27,9 +27,9 @@ test('physical preview resolution retains logical viewport and DPR', () => {
 test('JSONC metadata preserves literal slashes and exposes inherited controls', () => {
     assert.deepEqual(parseJsonc('\uFEFF{/*a*/"url":"https://foo", //b\n "a":[1,],}'), {url:'https://foo', a:[1]});
     assert.deepEqual(documentDefinitions('"panel@common.panel": {"type":"panel"}', 'sample'), ['sample.panel']);
-    const data = JSON.parse(hostPayload('{"$desktop_screen":false,"#title":"Example",}', true));
+    const data = JSON.parse(hostPayload('{"$desktop_screen":false,"#title":"Example",}'));
     assert.equal(data.$desktop_screen,false);
-    assert.equal(data.$pocket_screen,false);
+    assert.equal(data.$pocket_screen,undefined);
     assert.equal(data['#title'],'Example');
 });
 test('supplied Bedrock archive imports and its registry resolves', async () => {
@@ -50,8 +50,10 @@ test('supplied Bedrock archive imports and its registry resolves', async () => {
 });
 
 test('phone profile and DPR scaling', () => {
-    const data = JSON.parse(hostPayload('{"#title":"mobile"}', 'pocket'));
-    assert.equal(data.$touch,true); assert.equal(data.$desktop_screen,false); assert.equal(data.$pocket_screen,true);
+    assert.equal(platformForProfile('pocket'), 'pocket_phone');
+    assert.equal(platformForProfile('desktop'), 'windows_desktop');
+    assert.equal(platformForProfile('console'), 'xbox');
+    assert.equal(JSON.parse(hostPayload('{"#title":"mobile"}'))['#title'], 'mobile');
     assert.deepEqual(previewRaster(720,1280,360,640,2,2,true), {width:720,height:1280,cssWidth:360,cssHeight:640,scale:2});
     const low = previewRaster(4096,4096,4000,4000,3,1,false,2048);
     assert.ok(low.width<=2048&&low.height<=2048);

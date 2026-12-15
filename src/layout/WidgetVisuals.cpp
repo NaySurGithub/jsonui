@@ -153,13 +153,30 @@ void ApplyWidgetVisuals(LNode& node) {
 
     if (node.type == "edit_box") {
         const auto target = node.Str("text_control", "display_text");
+        const auto placeholder = node.Str("place_holder_control", "place_holder_control");
+        const auto* field = node.bag.Find("#property_field");
+        const std::string text = field && field->IsString() ? field->StringOrEmpty() : std::string();
+        const bool selected = state(node, "#edit_selected");
+        const auto copy = [&](LNode& label, const char* key) {
+            if (const auto* v = node.bag.Find(key))
+                label.bag.Set(key, *v);
+        };
         const auto visit = [&](const auto& self, LNode& parent) -> void {
             for (auto& child : parent.kids) {
                 if (child->id == target && child->type == "label") {
-                    if (const auto* field = node.bag.Find("#property_field"); field && field->IsString()) {
-                        child->text = field->StringOrEmpty();
+                    if (field && field->IsString()) {
+                        child->text = text;
                         child->bag.Set("#text", *field);
                     }
+                    // Edit projection: literal text (no localization or formatting), caret and selection.
+                    child->bag.Set("#edit_display_text", json::Value(child->text));
+                    copy(*child, "#edit_caret");
+                    copy(*child, "#edit_anchor");
+                    child->bag.Set("#edit_selected", json::Value(selected));
+                } else if (child->id == placeholder) {
+                    child->paint = text.empty() && !selected;
+                    if (child->paint && child->type == "label" && selected)
+                        child->paint = false;
                 } else {
                     self(self, *child);
                 }

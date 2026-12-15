@@ -43,6 +43,14 @@ class UiLibrary {
     }
 
     void SetPackRoots(std::vector<std::string> roots);
+
+    // Native (engine-supplied) variables layered over pack globals.
+    void SetNativeVariables(Vars natives) {
+        nativeVars = std::move(natives);
+        globalsLoaded = false;
+        globals.clear();
+    }
+
     std::vector<std::string> References();
     static std::shared_ptr<UiLibrary> WithDocument(std::shared_ptr<UiLibrary> base, json::Value document);
 
@@ -96,6 +104,7 @@ class UiLibrary {
     std::deque<json::Value> documents;
     std::shared_ptr<UiLibrary> parentLibrary;
     Vars globals;
+    Vars nativeVars;
     bool globalsLoaded = false;
     bool packRoots = false;
     DefinitionFilter definitionFilter;

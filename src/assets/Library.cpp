@@ -401,6 +401,8 @@ const Vars& UiLibrary::GlobalVariables() {
                         globals[name] = member.second;
                 }
         }
+        for (const auto& [name, value] : nativeVars)
+            globals.insert_or_assign(name, value);
         if (globalsObserver)
             globalsObserver(globals);
     }

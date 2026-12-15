@@ -4,6 +4,8 @@
 #include <jsonui/detail/UiLayout.hpp>
 #include <jsonui/frame.hpp>
 #include <jsonui/input.hpp>
+#include <jsonui/platform.hpp>
+#include <jsonui/text.hpp>
 #include <memory>
 
 namespace jsonui {
@@ -29,7 +31,7 @@ class binding_writer {
     void set(std::string_view name, value v);
 
     template <fixed_string Name, class T> void set(T&& v) {
-        static_assert(Name.view().starts_with("#"));
+        static_assert(Name.starts_with('#'));
         set(Name.view(), to_value(std::forward<T>(v)));
     }
 
@@ -54,6 +56,21 @@ class context {
     }
 
     bool load_ui_directories(std::vector<std::filesystem::path> roots);
+
+    // Native variable profile (defaults to windows_desktop). Changing it re-resolves definitions on the
+    // next load/reload; screens created afterwards see the new values.
+    void set_platform(jsonui::platform profile);
+    jsonui::platform current_platform() const;
+    void set_native_variable(std::string_view name, value v);
+    void set_native_variables(bindings natives);
+    const bindings& native_variables() const;
+
+    // Resources shared by every screen created from this context.
+    std::shared_ptr<const jsonui::assets> resources() const;
+    std::shared_ptr<const font_system> fonts() const;
+    // Replace the asset roots (textures, texts, fonts) independently of the UI definition roots.
+    void set_asset_roots(std::vector<std::filesystem::path> roots);
+    void set_locale(std::string locale);
     bool reload();
     bool changed() const;
     const std::vector<std::string>& diagnostics() const;
@@ -79,7 +96,7 @@ class screen {
     void set(std::string_view name, value v);
 
     template <fixed_string Name, class T> void set(T&& v) {
-        static_assert(Name.view().starts_with("#"));
+        static_assert(Name.starts_with('#'));
         set(Name.view(), to_value(std::forward<T>(v)));
     }
 
@@ -110,9 +127,13 @@ class screen {
     void set_factory(std::string_view name, std::vector<factory_item> items);
 
     void set_services(services svc);
+    // Physical pixels per GUI unit; affects text alignment snapping.
+    void set_gui_scale(float scale);
     void fire(std::string_view event);
 
     animation_notifications take_animation_notifications();
+    // Sounds requested by input since the last call (host plays them).
+    std::vector<sound_event> take_sounds();
 
     void apply_input(const std::vector<input_event>& events);
     void set_control_property(std::string_view path, std::string_view property, value v);
@@ -132,7 +153,7 @@ class screen {
 };
 
 template <fixed_string Name> screen context::create(bindings vars) {
-    static_assert(Name.view().find('.') != std::string_view::npos, "Expected namespace.control");
+    static_assert(Name.contains('.'), "Expected namespace.control");
     return create(Name.view(), std::move(vars));
 }
 

@@ -7,6 +7,7 @@
 #include <cmath>
 #include <deque>
 #include <optional>
+#include <utility>
 
 namespace jsonui::engine {
 using reference::SplitName;
@@ -14,6 +15,37 @@ using reference::SplitName;
 namespace {
 bool IsNameChar(char c) {
     return std::isalnum(static_cast<unsigned char>(c)) || c == '_';
+}
+
+// Expression strings have no escape sequences, so a value is quoted with whichever quote it does not
+// contain; text containing both kinds becomes a parenthesized concatenation of safe pieces.
+std::string QuoteLiteral(const std::string& text) {
+    if (!text.contains('\''))
+        return "'" + text + "'";
+    if (!text.contains('"'))
+        return "\"" + text + "\"";
+    std::string out = "(";
+    std::string piece;
+    char quote = 0;
+    const auto flush = [&] {
+        if (!quote)
+            return;
+        if (out.size() > 1)
+            out += " + ";
+        out += quote + piece + quote;
+        piece.clear();
+        quote = 0;
+    };
+    for (char c : text) {
+        const char needed = c == '\'' ? '"' : c == '"' ? '\'' : 0;
+        if (needed && quote && quote != needed)
+            flush();
+        if (!quote)
+            quote = needed ? needed : '\'';
+        piece += c;
+    }
+    flush();
+    return out + ")";
 }
 
 std::string Literal(const json::Value& v, bool expression) {
@@ -25,7 +57,7 @@ std::string Literal(const json::Value& v, bool expression) {
 
     case json::Value::Type::String:
         return expression && !(v.StringOrEmpty().size() > 1 && v.StringOrEmpty()[0] == '#')
-                   ? "'" + v.StringOrEmpty() + "'"
+                   ? QuoteLiteral(v.StringOrEmpty())
                    : v.StringOrEmpty();
     case json::Value::Type::Null:
         return expression ? "null" : "";
@@ -165,10 +197,12 @@ class Builder {
         if (!ref.empty() && ref[0] == '@')
             ref.erase(0, 1);
 
+        const std::string alternate = std::exchange(altNs, {});
         std::vector<Layer> layers;
+        std::string directNs;
         if (!ref.empty()) {
             std::unordered_set<std::string> visited;
-            ResolveChain(ref, ns, layers, 0, parentVars, visited);
+            ResolveChain(ref, ns, layers, 0, parentVars, visited, alternate, &directNs);
         }
         layers.push_back({&overrides, ns});
 
@@ -192,7 +226,12 @@ class Builder {
             defName = dot == std::string::npos ? ref : ref.substr(dot + 1);
             if (dot != std::string::npos)
                 defNs = ref.substr(0, dot);
+            else if (!directNs.empty())
+                defNs = directNs;
         }
+        // Unqualified names inside this control resolve against the namespace of the reference that
+        // created it (the game's rule); the namespace of the file declaring a child is the fallback.
+        const std::string ownNs = defNs;
         const auto applyNested = [&](const std::string& lookupNs) {
             const auto* nested = library.Nested(lookupNs);
             if (!nested)
@@ -231,7 +270,8 @@ class Builder {
                 AssignVariable(writable(), member.first, member.second, &chainDefaults);
             }
             if (const json::Value* conditional = layer.json->Find("variables")) {
-                const auto entries = conditional->IsObject() ? json::Value::Array{*conditional} : conditional->ArrayOrEmpty();
+                const auto entries =
+                    conditional->IsObject() ? json::Value::Array{*conditional} : conditional->ArrayOrEmpty();
                 for (const json::Value& entry : entries) {
                     if (!entry.IsObject())
                         continue;
@@ -326,7 +366,7 @@ class Builder {
         auto node = std::make_unique<Node>();
         node->name = name;
         node->path = parentPath.empty() ? name : parentPath + "/" + name;
-        node->ns = ns;
+        node->ns = ownNs;
         node->conditionalVariables = std::move(runtimeConditions);
         report.nodes++;
 
@@ -346,7 +386,9 @@ class Builder {
             }
             if (value.IsBool() || value.IsNumber() ||
                 (value.IsString() && !IsExpression(value.StringOrEmpty()) && !value.StringOrEmpty().empty() &&
-                 value.StringOrEmpty()[0] != '#')) {
+                 value.StringOrEmpty()[0] != '#' && value.StringOrEmpty()[0] != '$')) {
+                if (value.IsString())
+                    value = json::Value(value.StringOrEmpty() == "true");
                 if (Truthy(value))
                     return nullptr;
                 substituted.Erase("ignored");
@@ -368,7 +410,8 @@ class Builder {
             if (!childPatches.empty())
                 if (const auto it = childPatches.find(SplitName(entry.key)); it != childPatches.end())
                     childPending = it->second;
-            auto child = Build(entry.key, *entry.value, entry.ns, vars, node->path, depth + 1,
+            altNs = entry.ns;
+            auto child = Build(entry.key, *entry.value, ownNs, vars, node->path, depth + 1,
                                childPending.empty() ? nullptr : &childPending);
             if (child)
                 node->children.push_back(std::move(child));
@@ -488,6 +531,7 @@ class Builder {
     const Vars& globals;
     bool deferFactories;
     const Vars* screenBindings;
+    std::string altNs;
 
     bool EvaluateScreenCondition(const std::string& expression, json::Value& result) const {
         if (!screenBindings)
@@ -557,7 +601,8 @@ class Builder {
     }
 
     void ResolveChain(const std::string& ref, const std::string& currentNs, std::vector<Layer>& out,
-                      int depth, const Vars& vars, std::unordered_set<std::string>& visited) {
+                      int depth, const Vars& vars, std::unordered_set<std::string>& visited,
+                      const std::string& alternateNs = {}, std::string* resolvedNs = nullptr) {
         if (depth > 64) {
             report.missingControls.insert("inheritance depth limit: " + ref);
             return;
@@ -570,8 +615,12 @@ class Builder {
             name = ref.substr(dot + 1);
         }
         const UiLibrary::Def* def = library.Find(ns, name);
+        if (!def && dot == std::string::npos && !alternateNs.empty() && alternateNs != ns)
+            def = library.Find(alternateNs, name);
         if (!def && dot == std::string::npos)
             def = library.Find("common", name);
+        if (def && resolvedNs)
+            *resolvedNs = def->ns;
         if (!def) {
             report.missingControls.insert(ns + "." + name);
             return;
@@ -588,7 +637,8 @@ class Builder {
             if (parent.contains('$')) {
                 Vars scope = vars;
                 for (const auto& [key, value] : def->json->ObjectOrEmpty())
-                    if (key.starts_with('$')) AssignVariable(scope, key, value);
+                    if (key.starts_with('$'))
+                        AssignVariable(scope, key, value);
                 parent = Sub(json::Value(parent), scope, &report.unresolvedVariables).StringOrEmpty();
             }
             if (!parent.empty() && !parent.contains('$'))

@@ -1,4 +1,3 @@
-#include "Presenter.hpp"
 #include "Document.hpp"
 #include <jsonui/detail/UiReference.hpp>
 #include <jsonui/jsonui.hpp>
@@ -17,39 +16,24 @@
 #ifdef __EMSCRIPTEN__
 #include <emscripten.h>
 #define EXPORT EMSCRIPTEN_KEEPALIVE
-
-EM_JS(float, measure_text, (const char* text, float scale, int font), {
-    return Module.measureUiText ? Module.measureUiText(UTF8ToString(text), scale, font)
-                                : UTF8ToString(text).length * 6 * scale;
-});
-
-EM_JS(int, copy_pixels, (uint8_t* destination, size_t size), {
-    if (!Module.copyUiPixels)
-        return 0;
-    return Module.copyUiPixels(HEAPU8.subarray(destination, destination + size)) ? 1 : 0;
-});
 #else
 #define EXPORT
-
-float measure_text(const char* text, float scale, int) {
-    return std::char_traits<char>::length(text) * 6 * scale;
-}
-
-int copy_pixels(uint8_t*, size_t) {
-    return 0;
-}
 #endif
 
 namespace {
 using namespace jsonui;
 context ui;
 std::optional<screen> active;
-std::unique_ptr<assets> resources;
-std::unique_ptr<preview::Presenter> presenter;
+std::shared_ptr<assets> resources;
+std::shared_ptr<font_system> fonts = std::make_shared<font_system>();
+std::vector<std::filesystem::path> asset_roots;
+platform profile = platform::windows_desktop;
+float gui_scale = 2;
 input_router input;
 std::string response;
 std::string error;
 std::vector<uint8_t> framebuffer;
+render_stats last_stats;
 value host_data = value::MakeObject();
 extent viewport{320, 180};
 
@@ -67,12 +51,7 @@ const char* answer(value result) {
 
 void install_services(screen& target) {
     services svc;
-    svc.textWidth = [](const std::string& text, float scale, font_kind font) {
-        return measure_text(text.c_str(), scale, int(font));
-    };
-    svc.lineHeight = [](float scale, font_kind font) {
-        return (font == font_kind::Ten ? 11.f : 9.f) * scale;
-    };
+    svc.fonts = fonts;
     svc.textureSize = [](const std::string& name, int& w, int& h) {
         auto asset = resources ? resources->texture(name) : std::nullopt;
         if (!asset || !asset->width || !asset->height)
@@ -89,10 +68,21 @@ void install_services(screen& target) {
         h = asset->metadata.baseH;
         return true;
     };
+    svc.textureAnimation = [](const std::string& name) {
+        auto asset = resources ? resources->texture(name) : std::nullopt;
+        return asset ? asset->metadata.animation : std::shared_ptr<const engine::AsepriteAnimation>{};
+    };
     svc.localize = [](const std::string& key) {
         return resources ? resources->localize(key) : key;
     };
     target.set_services(std::move(svc));
+    target.set_gui_scale(gui_scale);
+}
+
+void reload_fonts() {
+    auto next = std::make_shared<font_system>();
+    next->load(asset_roots);
+    fonts = std::move(next);
 }
 
 value parse_object(const char* source) {
@@ -172,6 +162,10 @@ const char* events(const std::vector<input_event>& list) {
         v.Set("action", value(event.action));
         v.Set("index", value(event.index));
         v.Set("collection", value(event.collection));
+        if (!event.text.empty())
+            v.Set("text", value(event.text));
+        if (event.command >= 0)
+            v.Set("command", value(event.command));
         if (!event.property.empty()) {
             v.Set("property", value(event.property));
             v.Set("value", event.data);
@@ -203,27 +197,30 @@ EXPORT const char* jsonui_preview_load(const char* paths) {
             }
             return result;
         };
-        std::vector<std::filesystem::path> definition_roots, asset_roots;
+        std::vector<std::filesystem::path> definition_roots, roots;
         if (input.IsArray()) {
             definition_roots = read_paths(input);
-            asset_roots = definition_roots;
+            roots = definition_roots;
         } else if (input.IsObject()) {
             const auto* definitions = input.Find("ui");
             const auto* assets = input.Find("assets");
             if (!definitions || !assets)
                 throw std::invalid_argument("Expected ui and assets directory lists");
             definition_roots = read_paths(*definitions);
-            asset_roots = read_paths(*assets);
+            roots = read_paths(*assets);
         } else {
             throw std::invalid_argument("Expected resource directory lists");
         }
         context next;
+        next.set_platform(profile);
         if (!definition_roots.empty())
             next.load_packs(std::move(definition_roots));
-        auto next_resources = std::make_unique<jsonui::assets>(std::move(asset_roots));
+        auto next_resources = std::make_shared<jsonui::assets>(roots);
         next_resources->load_language("en_US");
         ui = std::move(next);
         resources = std::move(next_resources);
+        asset_roots = std::move(roots);
+        reload_fonts();
         if (active)
             active->invalidate();
         auto result = jsonui::value::MakeObject();
@@ -263,12 +260,12 @@ EXPORT const char* jsonui_preview_definition(const char* name) {
 }
 
 EXPORT const char* jsonui_preview_compile(const char* source, const char* preferred, const char* bindings,
-                                           const char* scope) {
+                                          const char* scope) {
     try {
         auto data = parse_object(bindings);
         validate_host(data);
         auto selection = preview::prepare_document(ui, source ? source : "", scope ? scope : "preview",
-                                                  preferred ? preferred : "");
+                                                   preferred ? preferred : "");
         auto next = ui.create_document(std::move(selection.document), selection.selected);
         activate(std::move(next), std::move(data));
         auto result = value::MakeObject();
@@ -395,6 +392,13 @@ EXPORT const char* jsonui_preview_pointer(int phase, int pointer, float x, float
     return "[]";
 }
 
+// A controller/keyboard button id such as "button.menu_exit", routed through button_mappings.
+EXPORT const char* jsonui_preview_button(const char* id, int down) {
+    if (!active || !id)
+        return nullptr;
+    return events(::input.button(active->layout(viewport), id, down != 0));
+}
+
 EXPORT const char* jsonui_preview_key(int key) {
     if (!active)
         return nullptr;
@@ -415,13 +419,7 @@ EXPORT const char* jsonui_preview_text(const char* text) {
 }
 
 EXPORT int jsonui_preview_text_focus() {
-    if (!active)
-        return 0;
-    for (const auto& control : active->layout(viewport).controls) {
-        if (control.path == ::input.focused())
-            return control.type == "edit_box";
-    }
-    return 0;
+    return active && !::input.editing().empty();
 }
 
 EXPORT const char* jsonui_preview_scroll(float x, float y, float amount) {
@@ -430,19 +428,147 @@ EXPORT const char* jsonui_preview_scroll(float x, float y, float amount) {
     return events(::input.scroll(active->layout(viewport), x, y, amount));
 }
 
-EXPORT int jsonui_preview_present(unsigned w, unsigned h) {
+EXPORT const char* jsonui_preview_edit_key(int key, int extend) {
+    if (!active || key < 0 || key > static_cast<int>(edit_key::submit))
+        return "[]";
+    const auto& scene = active->layout(viewport);
+    return events(::input.key(scene, static_cast<edit_key>(key), extend != 0));
+}
+
+EXPORT int jsonui_preview_editing() {
+    return active && !::input.editing().empty();
+}
+
+EXPORT const char* jsonui_preview_edit_deselect() {
+    if (!active)
+        return "[]";
+    return events(::input.select_edit(active->layout(viewport), false));
+}
+
+// Text currently selected in the active edit box (for copy/cut).
+EXPORT const char* jsonui_preview_selection() {
+    response.clear();
+    if (!active || ::input.editing().empty())
+        return response.c_str();
+    for (const auto& c : active->layout(viewport).controls) {
+        if (c.path != ::input.editing())
+            continue;
+        const auto* text = c.property_bag.Find("#edit_text");
+        const auto* caret = c.property_bag.Find("#edit_caret");
+        const auto* anchor = c.property_bag.Find("#edit_anchor");
+        if (!text || !caret || !anchor)
+            break;
+        const auto& s = text->StringOrEmpty();
+        const auto a = std::min<std::size_t>(
+            s.size(), static_cast<std::size_t>(std::max<long long>(0, caret->IntegerOr())));
+        const auto b = std::min<std::size_t>(
+            s.size(), static_cast<std::size_t>(std::max<long long>(0, anchor->IntegerOr())));
+        response = s.substr(std::min(a, b), std::max(a, b) - std::min(a, b));
+        break;
+    }
+    return response.c_str();
+}
+
+// Touch drag scrolling: a delta in GUI units applied to the scroll view under the point.
+EXPORT const char* jsonui_preview_pan(float x, float y, float delta) {
+    if (!active)
+        return nullptr;
+    const auto& scene = active->layout(viewport);
+    auto list = ::input.scroll(scene, x, y, 1);
+    for (auto& e : list)
+        e.wheel = delta;
+    return events(list);
+}
+
+EXPORT int jsonui_preview_platform(const char* name) {
+    platform next;
+    if (!name || !parse_platform(name, next))
+        return 0;
+    profile = next;
+    ui.set_platform(profile);
+    return 1;
+}
+
+EXPORT const char* jsonui_preview_reload_fonts() {
+    reload_fonts();
+    if (active) {
+        install_services(*active);
+        active->invalidate();
+    }
+    response = fonts->description();
+    return response.c_str();
+}
+
+EXPORT const char* jsonui_preview_font_description() {
+    response = fonts->description();
+    return response.c_str();
+}
+
+// Rasterizes the current frame into an RGBA buffer of width × height pixels.
+// scale is physical pixels per GUI unit; returns a pointer into WebAssembly memory or 0.
+EXPORT uint8_t* jsonui_preview_render(unsigned width, unsigned height, float scale, double time, int guides) {
     try {
-        if (!w || !h || w > 4096 || h > 4096)
-            return 0;
-        framebuffer.resize(size_t(w) * h * 4);
-        if (!copy_pixels(framebuffer.data(), framebuffer.size()))
-            return 0;
-        if (!presenter)
-            presenter = std::make_unique<preview::Presenter>();
-        return presenter->present(w, h, framebuffer);
+        if (!active || !width || !height || width > 8192 || height > 8192 || !(scale > 0))
+            return nullptr;
+        const auto& scene = active->layout(viewport);
+        framebuffer.assign(std::size_t(width) * height * 4, 0);
+        image target;
+        target.width = static_cast<int>(width);
+        target.height = static_cast<int>(height);
+        target.rgba.swap(framebuffer);
+        for (std::size_t i = 0; i < target.rgba.size(); i += 4) {
+            target.rgba[i] = 0x23;
+            target.rgba[i + 1] = 0x26;
+            target.rgba[i + 2] = 0x2d;
+            target.rgba[i + 3] = 255;
+        }
+        // One renderer per asset set, so custom renderers keep their state (GIF clocks, bubbles...).
+        static std::shared_ptr<assets> owner;
+        static std::optional<renderer> painter;
+        if (!painter || owner != resources) {
+            painter.emplace(resources, fonts);
+            owner = resources;
+        }
+        auto& r = *painter;
+        static const hud_state hud = [] {
+            hud_state state;
+            state.health = 20;
+            state.armor = 10;
+            state.food = 18;
+            state.player_name = "Steve";
+            state.splashes = {"JSON UI!"};
+            return state;
+        }();
+        render_options options;
+        options.hud = &hud;
+        options.gui_scale = scale;
+        options.time = time;
+        options.custom_placeholders = guides != 0;
+        r.render_into(target, scene, options);
+        framebuffer.swap(target.rgba);
+        last_stats = r.stats();
+        return framebuffer.data();
     } catch (const std::exception& e) {
         error = e.what();
-        return 0;
+        return nullptr;
+    }
+}
+
+EXPORT const char* jsonui_preview_render_stats() {
+    auto v = value::MakeObject();
+    v.Set("images", value(static_cast<long long>(last_stats.images)));
+    v.Set("labels", value(static_cast<long long>(last_stats.labels)));
+    v.Set("glyphs", value(static_cast<long long>(last_stats.glyphs)));
+    v.Set("customs", value(static_cast<long long>(last_stats.customs)));
+    v.Set("missing", value(static_cast<long long>(last_stats.missing_textures)));
+    return answer(std::move(v));
+}
+
+EXPORT void jsonui_preview_set_scale(float scale) {
+    if (scale > 0 && std::isfinite(scale)) {
+        gui_scale = scale;
+        if (active)
+            active->set_gui_scale(scale);
     }
 }
 }

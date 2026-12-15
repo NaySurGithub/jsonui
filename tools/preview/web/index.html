@@ -23,7 +23,7 @@
                 <h2>Assets</h2>
                 <p id="asset-state" class="muted" role="status">Preparing Minecraft textures and fonts...</p>
                 <button id="asset-retry">Reload Minecraft assets</button>
-                <label class="file-button">Add Minecraft fonts<input type="file" id="font-files" accept=".png,.ttf,.otf,.woff2" multiple></label>
+                <label class="file-button" title="font/ files from the game's vanilla resource pack: default8.png, glyph_XX.png, ascii_sga.png, font_metadata.json, emoticons.json, smooth/*, .ttf/.otf">Add Minecraft fonts<input type="file" id="font-files" accept=".png,.ttf,.otf,.json,.fontdata,.dat" multiple></label>
                 <label class="file-button">Add custom textures<input type="file" id="texture-files" accept=".png,.tga,.json" multiple></label>
                 <label class="file-button">Import UI / resource-pack ZIP<input type="file" id="archive" accept=".zip,.mcpack"></label>
                 <label class="file-button">Import UI / pack folder<input type="file" id="folder" webkitdirectory multiple></label>
@@ -93,8 +93,7 @@
                 <label class="live-control"><input id="guides" type="checkbox"> Guides</label>
             </div>
             <div class="stage" id="stage" data-renderer="software" tabindex="0" aria-label="Interactive JSON UI preview">
-                <canvas id="canvas" width="960" height="540" aria-hidden="true"></canvas>
-                <canvas id="surface" width="960" height="540" aria-hidden="true"></canvas>
+                                <canvas id="surface" width="960" height="540" aria-hidden="true"></canvas>
                 <div id="empty" class="empty-state" hidden></div>
                 <textarea id="text-input" class="input-proxy" tabindex="-1" aria-label="Preview text field" autocomplete="off" spellcheck="false" autocapitalize="off" autocorrect="off"></textarea>
             </div>
@@ -107,7 +106,7 @@
                 </div>
                 <section class="tab-panel host-panel" id="host-panel" role="tabpanel" aria-labelledby="tab-host">
                     <textarea id="bindings" spellcheck="false" aria-label="Host bindings">{}</textarea>
-                    <div class="host-toolbar"><label title="Simulated host environment; explicit host data overrides these">Host <select id="host-profile" aria-label="Host environment"><option value="desktop">Desktop</option><option value="pocket">Pocket / touch</option><option value="none">Custom only</option></select></label><span class="muted">#bindings, $variables, collections</span><button id="apply">Apply</button></div>
+                    <div class="host-toolbar"><label title="Simulated host environment; explicit host data overrides these">Host <select id="host-profile" aria-label="Host environment"><option value="desktop">Windows desktop</option><option value="gamepad">Windows gamepad</option><option value="pocket">Pocket / touch</option><option value="tablet">Tablet / touch</option><option value="console">Console (Xbox)</option><option value="education">Education</option></select></label><span class="muted">#bindings, $variables, collections</span><button id="apply">Apply</button></div>
                 </section>
                 <section class="tab-panel" id="diagnostics-panel" role="tabpanel" aria-labelledby="tab-diagnostics" hidden><pre id="diagnostics" aria-live="polite"></pre></section>
                 <section class="tab-panel" id="events-panel" role="tabpanel" aria-labelledby="tab-events" hidden><pre id="events"></pre></section>

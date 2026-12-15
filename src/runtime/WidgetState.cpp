@@ -41,6 +41,67 @@ void limit_codepoints(std::string& text, std::size_t maximum) {
     }
 }
 
+std::size_t next_offset(const std::string& text, std::size_t at) {
+    if (at >= text.size())
+        return text.size();
+    ++at;
+    while (at < text.size() && continuation(static_cast<unsigned char>(text[at])))
+        ++at;
+    return at;
+}
+
+std::size_t previous_offset(const std::string& text, std::size_t at) {
+    if (at == 0)
+        return 0;
+    --at;
+    while (at > 0 && continuation(static_cast<unsigned char>(text[at])))
+        --at;
+    return at;
+}
+
+std::size_t count_codepoints(std::string_view text) {
+    std::size_t n = 0;
+    for (unsigned char c : text)
+        n += !continuation(c);
+    return n;
+}
+
+std::size_t line_start(const std::string& text, std::size_t at) {
+    if (at == 0)
+        return 0;
+    const auto previous = text.rfind('\n', at - 1);
+    return previous == std::string::npos ? 0 : previous + 1;
+}
+
+std::size_t line_end(const std::string& text, std::size_t at) {
+    const auto next = text.find('\n', at);
+    return next == std::string::npos ? text.size() : next;
+}
+
+char32_t decode(std::string_view piece) {
+    const auto b0 = static_cast<unsigned char>(piece[0]);
+    if (b0 < 0x80 || piece.size() == 1)
+        return b0;
+    char32_t c = piece.size() == 2 ? (b0 & 0x1f) : piece.size() == 3 ? (b0 & 0x0f) : (b0 & 0x07);
+    for (std::size_t i = 1; i < piece.size(); ++i)
+        c = (c << 6) | (static_cast<unsigned char>(piece[i]) & 0x3f);
+    return c;
+}
+
+// Bedrock text_type filters: ExtendedASCII (default), IdentifierChars, NumberChars.
+bool allowed(char32_t cp, std::string_view type, bool newline) {
+    if (cp == '\n')
+        return newline;
+    if (cp < 0x20 || (cp >= 0x7f && cp <= 0x9f))
+        return false;
+    const bool digit = cp >= U'0' && cp <= U'9';
+    if (type == "NumberChars")
+        return digit || cp == '.' || cp == '-' || cp == '+';
+    if (type == "IdentifierChars")
+        return digit || (cp >= U'A' && cp <= U'Z') || (cp >= U'a' && cp <= U'z') || cp == U'_';
+    return true;
+}
+
 }
 
 const value* widget_state::get(const control& node, std::string_view key) const {
@@ -63,6 +124,9 @@ void widget_state::prune(const std::unordered_set<std::string>& previous,
         return removed(entry.first);
     });
     std::erase_if(scroll_offsets, [&](const auto& entry) {
+        return removed(entry.first);
+    });
+    std::erase_if(edits, [&](const auto& entry) {
         return removed(entry.first);
     });
     std::erase_if(pressed, [&](const auto& entry) {
@@ -122,6 +186,32 @@ std::vector<std::string> widget_state::external_write(std::string_view name, std
         it = local_writes.erase(it);
     }
     return changed;
+}
+
+widget_state::edit_session& widget_state::session(const control& node) {
+    auto [it, added] = edits.try_emplace(node.path);
+    if (added) {
+        if (const auto* current = get(node, "#property_field"); current && current->IsString())
+            it->second.text = current->StringOrEmpty();
+        else
+            it->second.text = node.text;
+        it->second.caret = it->second.anchor = it->second.text.size();
+    } else if (const auto* current = get(node, "#property_field");
+               current && current->IsString() && current->StringOrEmpty() != it->second.text) {
+        // The host changed the bound text: adopt it and clamp the caret.
+        it->second.text = current->StringOrEmpty();
+        it->second.caret = std::min(it->second.caret, it->second.text.size());
+        it->second.anchor = std::min(it->second.anchor, it->second.text.size());
+    }
+    return it->second;
+}
+
+void widget_state::project(const control& node, edit_session& state) {
+    set(node.path, "#property_field", value(state.text));
+    set(node.path, "#edit_text", value(state.text));
+    set(node.path, "#edit_caret", value(static_cast<long long>(state.caret)));
+    set(node.path, "#edit_anchor", value(static_cast<long long>(state.anchor)));
+    set(node.path, "#edit_selected", value(state.selected));
 }
 
 std::vector<binding_write> widget_state::apply(const frame& scene, const input_event& event) {
@@ -208,26 +298,141 @@ std::vector<binding_write> widget_state::apply(const frame& scene, const input_e
             scroll_offsets[node->path] = std::clamp(old + event.wheel, 0.f, node->scroll_range);
         }
         break;
+    case input_phase::select:
+    case input_phase::deselect:
+        if (node && node->type == "edit_box") {
+            auto& state = session(*node);
+            state.selected = event.phase == input_phase::select;
+            if (state.selected) {
+                state.caret = state.anchor = state.text.size();
+                state.column.reset();
+            }
+            project(*node, state);
+        } else if (event.phase == input_phase::deselect) {
+            if (auto it = edits.find(event.path); it != edits.end()) {
+                it->second.selected = false;
+                set(event.path, "#edit_selected", value(false));
+            }
+        }
+        break;
     case input_phase::text:
         if (node && node->enabled && node->type == "edit_box") {
-            const auto* current = get(*node, "#property_field");
-            auto text = current ? current->StringOr("") : node->text;
-            if (event.erase) {
-                pop_codepoint(text);
-            } else {
-                auto addition = event.text;
-                if (!flag(node->properties, "multiline")) {
-                    std::erase(addition, '\r');
-                    std::erase(addition, '\n');
-                }
-                text += addition;
-            }
+            auto& state = session(*node);
+            const auto type = string_property(node->properties, "text_type");
+            const bool newline = flag(node->properties, "enabled_newline");
             const auto* limit = node->properties.Find("max_length");
-            const auto max = limit && limit->IsNumber() && std::isfinite(limit->NumberOr())
-                                 ? std::clamp(limit->NumberOr(), 0., 65536.)
-                                 : 65536.;
-            limit_codepoints(text, static_cast<std::size_t>(max));
-            publish("#property_field", value(std::move(text)));
+            const std::size_t max =
+                limit && limit->IsNumber() && std::isfinite(limit->NumberOr()) && limit->NumberOr() >= 0
+                    ? static_cast<std::size_t>(std::min(limit->NumberOr(), 65536.))
+                    : 65536;
+            auto lo = std::min(state.caret, state.anchor), hi = std::max(state.caret, state.anchor);
+            bool changed = false;
+            const auto replace = [&](std::string_view input) {
+                const std::size_t used = count_codepoints(std::string_view(state.text).substr(0, lo)) +
+                                         count_codepoints(std::string_view(state.text).substr(hi));
+                std::size_t budget = max > used ? max - used : 0;
+                std::string accepted;
+                for (std::size_t i = 0; i < input.size();) {
+                    std::size_t n = 1;
+                    const auto b = static_cast<unsigned char>(input[i]);
+                    if (b >= 0xf0)
+                        n = 4;
+                    else if (b >= 0xe0)
+                        n = 3;
+                    else if (b >= 0xc0)
+                        n = 2;
+                    n = std::min(n, input.size() - i);
+                    auto piece = input.substr(i, n);
+                    i += n;
+                    if (piece == "\r") {
+                        if (i < input.size() && input[i] == '\n')
+                            ++i;
+                        piece = "\n";
+                    }
+                    if (!allowed(decode(piece), type, newline) || budget == 0)
+                        continue;
+                    accepted.append(piece);
+                    --budget;
+                }
+                if (accepted.empty() && lo == hi)
+                    return;
+                changed = state.text.compare(lo, hi - lo, accepted) != 0 || changed;
+                state.text.replace(lo, hi - lo, accepted);
+                state.caret = state.anchor = lo + accepted.size();
+                state.column.reset();
+            };
+            const auto pos = state.caret;
+            if (event.command < 0 || (!event.text.empty() && event.command < 0)) {
+                replace(event.text);
+            } else {
+                const auto command = static_cast<edit_key>(event.command);
+                if (command != edit_key::up && command != edit_key::down)
+                    state.column.reset();
+                switch (command) {
+                case edit_key::backspace:
+                case edit_key::erase_forward:
+                    if (lo == hi) {
+                        if (command == edit_key::erase_forward)
+                            hi = next_offset(state.text, hi);
+                        else
+                            lo = previous_offset(state.text, lo);
+                    }
+                    changed = lo != hi;
+                    state.text.erase(lo, hi - lo);
+                    state.caret = state.anchor = lo;
+                    break;
+                case edit_key::enter:
+                    if (newline)
+                        replace("\n");
+                    break;
+                case edit_key::select_all:
+                    state.anchor = 0;
+                    state.caret = state.text.size();
+                    break;
+                case edit_key::left:
+                    state.caret = !event.extend && lo != hi ? lo : previous_offset(state.text, pos);
+                    break;
+                case edit_key::right:
+                    state.caret = !event.extend && lo != hi ? hi : next_offset(state.text, pos);
+                    break;
+                case edit_key::home:
+                    state.caret = line_start(state.text, pos);
+                    break;
+                case edit_key::end:
+                    state.caret = line_end(state.text, pos);
+                    break;
+                case edit_key::up:
+                case edit_key::down: {
+                    const auto start = line_start(state.text, pos), finish = line_end(state.text, pos);
+                    if (!state.column)
+                        state.column =
+                            count_codepoints(std::string_view(state.text).substr(start, pos - start));
+                    std::size_t target = start;
+                    if (command == edit_key::up) {
+                        if (start == 0)
+                            break;
+                        target = line_start(state.text, start - 1);
+                    } else {
+                        if (finish == state.text.size())
+                            break;
+                        target = finish + 1;
+                    }
+                    const auto stop = line_end(state.text, target);
+                    for (std::size_t i = 0; i < *state.column && target < stop; ++i)
+                        target = next_offset(state.text, target);
+                    state.caret = target;
+                    break;
+                }
+                default:
+                    break;
+                }
+                if (command != edit_key::backspace && command != edit_key::erase_forward &&
+                    command != edit_key::enter && command != edit_key::select_all && !event.extend)
+                    state.anchor = state.caret;
+            }
+            if (changed)
+                publish("#property_field", value(state.text));
+            project(*node, state);
         }
         break;
     }

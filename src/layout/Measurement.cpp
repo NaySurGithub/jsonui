@@ -1,3 +1,4 @@
+#include "jsonui/detail/LabelStyle.hpp"
 #include "jsonui/detail/LabelText.hpp"
 #include "jsonui/detail/UiExpr.hpp"
 #include "jsonui/detail/UiLayout.hpp"
@@ -106,6 +107,18 @@ void Evaluator::Intrinsic(LNode& n, float pw, const Dim& wd, float& iw, float& i
         }
         if (!Known(wrap) && Known(maxW))
             wrap = maxW;
+        if (services.fonts) {
+            auto style = detail::label_style(n.p);
+            style.wrap_width = Known(wrap) && wrap > 0 ? wrap : 0;
+            style.gui_scale = services.guiScale;
+            style.editing = n.bag.Find("#edit_display_text") != nullptr;
+            const auto layout = services.fonts->layout(plain, style);
+            iw = layout.width;
+            ih = plain.empty() && !style.editing ? 0.f : layout.height;
+            n.textLines = std::max<int>(1, static_cast<int>(layout.lines.size()));
+            n.textWidth = layout.width;
+            return;
+        }
         const float line = LineHeight(scale, font);
         int lines = 1;
         float width = 0;

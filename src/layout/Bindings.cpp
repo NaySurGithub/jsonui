@@ -1,8 +1,11 @@
+#include "jsonui/detail/LabelStyle.hpp"
 #include "jsonui/detail/LabelText.hpp"
 #include "jsonui/detail/UiExpr.hpp"
 #include "jsonui/detail/UiLayout.hpp"
 #include "jsonui/detail/layout/BindingOrder.hpp"
 #include "jsonui/detail/layout/Evaluator.hpp"
+#include <jsonui/localization.hpp>
+#include <ranges>
 
 #include <algorithm>
 #include <bit>
@@ -66,6 +69,14 @@ void Evaluator::WrapFinal(LNode& n) {
     if (n.text.empty())
         return;
 
+    if (services.fonts) {
+        auto style = detail::label_style(n.p);
+        style.wrap_width = n.w > 0 ? n.w : 0;
+        style.gui_scale = services.guiScale;
+        style.editing = n.bag.Find("#edit_display_text") != nullptr;
+        n.lines = services.fonts->layout(n.text, style).lines;
+        return;
+    }
     const float wrap = std::max(n.w, n.textWidth) + 0.01f;
     WrapLines(n.text, scale, font, wrap, n.lines);
     (void)lines;
@@ -526,18 +537,32 @@ std::string Evaluator::ResolveText(LNode& n, const Vars* vars) {
     std::string text;
     if (t && t->IsString())
         text = t->StringOrEmpty();
-    else if (t && t->IsNumber())
-        text = t->Dump();
+    else if (t && (t->IsNumber() || t->IsBool()))
+        text = t->Text();
     if (!t || t->IsNull()) {
         json::Value b;
 
         if (Lookup(n, "#text", vars, b))
-            text = b.IsString() ? b.StringOrEmpty() : (b.IsNull() ? std::string() : b.Dump());
+            text = b.Text();
     }
-    if (n.Bool("localize", true) && services.localize && !text.empty() && !text.contains(' ') &&
-        text.contains('.'))
-        text = services.localize(text);
-    return text;
+    if (!n.Bool("localize", true) || !services.localize || text.empty())
+        return text;
+    text = services.localize(text);
+    // Hosts pass format arguments for %s/%d/%1 slots through the "#text_arguments" binding.
+    std::vector<std::string> arguments;
+    json::Value bound;
+    if (const auto* given = n.bag.Find("#text_arguments"))
+        bound = *given;
+    else
+        Lookup(n, "#text_arguments", vars, bound);
+    if (bound.IsArray())
+        for (const auto& argument : bound.ArrayOrEmpty() | std::views::take(64))
+            arguments.push_back(argument.Text());
+    else if (!bound.IsNull())
+        arguments.push_back(bound.Text());
+    return format_localized(text, arguments, [this](std::string_view key) {
+        return services.localize(std::string(key));
+    });
 }
 
 }

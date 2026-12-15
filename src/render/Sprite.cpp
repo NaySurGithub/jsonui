@@ -110,12 +110,12 @@ std::vector<sprite_quad> sprite_geometry(const control& node, const texture_asse
     if (ratio > 0 && dir != "none") {
         rect visible = dst;
         if (dir == "left" || dir == "right" || dir == "center" || dir == "center_horizontal") {
-            auto [off, span] = crop(true, dir == "left", dir.starts_with("center"));
+            auto [off, span] = crop(true, dir == "right", dir.starts_with("center"));
             visible.x += off;
             visible.width = span;
         }
         if (dir == "up" || dir == "down" || dir == "center" || dir == "center_vertical") {
-            auto [off, span] = crop(false, dir == "up", dir.starts_with("center"));
+            auto [off, span] = crop(false, dir == "down", dir.starts_with("center"));
             visible.y += off;
             visible.height = span;
         }

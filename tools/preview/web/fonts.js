@@ -34,6 +34,15 @@ export function fontKind(value) {
     return ({ minecraftten: 1, minecraftseven: 2, minecraftfive: 3, minecraftfiveregular: 3 })[key] || 0;
 }
 
+// Cell index of each character in Bedrock's default8 sheet.
+export function bedrockSheetIndex() {
+    const index = new Map();
+    default8Rows.forEach((row, r) => Array.from(row).forEach((char, c) => {
+        if (!index.has(char)) index.set(char, r * 16 + c);
+    }));
+    return index;
+}
+
 export function bedrockRows() {
     return default8Rows.slice();
 }

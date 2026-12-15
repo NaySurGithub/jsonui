@@ -22,7 +22,25 @@ enum class input_phase {
     scroll,
     change,
     hover_enter,
-    hover_leave
+    hover_leave,
+    select,  // an edit box starts receiving text input
+    deselect // an edit box stops receiving text input (focus may remain)
+};
+
+// Text-editing commands for the selected edit box (game button.edit_* actions).
+enum class edit_key {
+    left,
+    right,
+    up,
+    down,
+    home,
+    end,
+    backspace,
+    erase_forward,
+    enter,
+    select_all,
+    escape,
+    submit
 };
 enum class focus_direction { left, right, up, down, next, previous };
 
@@ -40,6 +58,8 @@ struct input_event {
     std::string property;
     value data;
     bool erase = false;
+    int command = -1;    // edit_key for text events carrying an editing command
+    bool extend = false; // extend the selection while moving the caret
 };
 
 class input_router {
@@ -53,24 +73,40 @@ class input_router {
     std::vector<input_event> activate(const frame& scene);
     std::vector<input_event> text(const frame& scene, std::string_view text);
     std::vector<input_event> backspace(const frame& scene);
+    // Editing keys for the selected edit box; returns nothing when no edit box is selected.
+    std::vector<input_event> key(const frame& scene, edit_key command, bool extend = false);
+    // Selects (true) or deselects (false) the focused edit box for typing.
+    std::vector<input_event> select_edit(const frame& scene, bool selected);
     std::vector<input_event> scroll(const frame& scene, float x, float y, float amount);
+    // A controller/keyboard button (e.g. "button.menu_exit") going down or up: routes it through the
+    // global and focused button_mappings of the screen, honouring scope, handle_select,
+    // handle_deselect and consume_event.
+    std::vector<input_event> button(const frame& scene, std::string_view id, bool down = true);
     std::vector<input_event> reconcile(const frame& scene);
 
     std::string_view focused() const noexcept {
         return focus_;
     }
 
+    // Path of the edit box receiving text, or empty.
+    std::string_view editing() const noexcept {
+        return editing_;
+    }
+
   private:
     std::string focus_;
+    std::string editing_;
     std::string hover_;
     std::unordered_map<std::string, std::string> remembered_;
 
-    enum class capture_kind { button, slider, scrollbar };
+    enum class capture_kind { button, slider, scrollbar, pan };
 
     struct capture {
         input_event event;
         float offset = 0;
         double last_value = 0;
+        float start_x = 0, start_y = 0;
+        bool moved = false;
         capture_kind kind = capture_kind::button;
     };
 

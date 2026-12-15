@@ -346,6 +346,22 @@ void Evaluator::FitScrollbars(LNode& node) {
             }
             if (!std::isfinite(requested))
                 requested = 0;
+            // jump_to_bottom_on_update follows growing content; #force_scroll_to_end pins the end.
+            bool toEnd = false;
+            if (const auto* force = node.bag.Find("#force_scroll_to_end"); force && Truthy(*force))
+                toEnd = true;
+            if (node.Bool("jump_to_bottom_on_update", false) && services.scrollRanges) {
+                const auto previous = services.scrollRanges->find(node.instanceKey);
+                if (previous == services.scrollRanges->end() || std::abs(previous->second - range) > 1e-3f)
+                    toEnd = true;
+            }
+            if (toEnd)
+                requested = range;
+            if (services.scrollWrites) {
+                (*services.scrollWrites)["\x01range:" + node.instanceKey] = range;
+                if (toEnd)
+                    (*services.scrollWrites)[node.instanceKey] = range;
+            }
             const float offset = std::clamp(requested, 0.f, range);
             node.scrollOffset = offset;
             node.scrollRange = range;
@@ -353,6 +369,21 @@ void Evaluator::FitScrollbars(LNode& node) {
             for (auto* child : content)
                 Place(*child, child->ax, child->ay - offset);
 
+            // The bar and track are only shown while there is something to scroll.
+            if (range <= 0 && !node.Bool("scrollbar_always_visible", false)) {
+                const auto panel = node.Str("scroll_box_and_track_panel");
+                const auto hide = [&](const auto& self, LNode& parent) -> void {
+                    for (auto& child : parent.kids) {
+                        if (child->type == "scroll_view")
+                            continue;
+                        if ((!panel.empty() && child->id == panel) || child.get() == thumb)
+                            child->paint = false;
+                        else
+                            self(self, *child);
+                    }
+                };
+                hide(hide, node);
+            }
             if (track && thumb && track->h > 0 && thumb->w > 0) {
                 const float fraction = contentHeight > viewport->h ? viewport->h / contentHeight : 1.f;
                 const float height = std::clamp(track->h * fraction, std::min(8.f, track->h), track->h);

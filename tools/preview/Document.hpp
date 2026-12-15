@@ -11,6 +11,7 @@ struct document_selection {
     std::string selected;
     std::vector<std::string> entries;
 };
+
 // Parse a complete document, named control fragment, single control, or controls array.
 document_selection prepare_document(context& base, std::string_view source, std::string_view scope,
                                     std::string_view preferred = {});
